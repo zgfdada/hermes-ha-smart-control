@@ -1,6 +1,8 @@
 """Per-profile configuration. Keep secrets outside the plugin and its database."""
+import math
 import os
 import re
+import threading
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,6 +22,41 @@ def root():
 
 
 @dataclass(frozen=True)
+class Timeouts:
+    gateway: float = 20
+    ha: float = 5
+    model: float = 9
+    connect: float = 3.5
+
+
+@dataclass(frozen=True)
+class ShortVoice:
+    enabled: bool = False
+    max_duration: float = 30
+    total: float = 12
+    attempt: float = 6
+    retries: int = 1
+    retry_delay: float = 0
+    min_remaining: float = 1.5
+
+
+def _settings(cls, values):
+    if not isinstance(values, dict) or set(values) - cls.__dataclass_fields__.keys():
+        raise ValueError("请核对超时和短语音配置项")
+    for key, value in values.items():
+        if key == "enabled":
+            valid = type(value) is bool
+        elif key == "retries":
+            valid = type(value) is int and value in (0, 1)
+        else:
+            valid = (type(value) in (float, int) and value <= threading.TIMEOUT_MAX and math.isfinite(value)
+                     and (value >= 0 if key in ("retry_delay", "min_remaining") else value > 0))
+        if not valid:
+            raise ValueError(f"配置值无效 {key}")
+    return cls(**values)
+
+
+@dataclass(frozen=True)
 class Config:
     url: str
     senders: tuple[str, ...] = ()
@@ -33,6 +70,8 @@ class Config:
     model: str = ""
     refresh_hours: int = 24
     voice: bool = False
+    timeouts: Timeouts = field(default_factory=Timeouts)
+    short_voice: ShortVoice = field(default_factory=ShortVoice)
 
 
 def load(directory):
@@ -45,6 +84,8 @@ def load(directory):
                 isinstance(s, str) and s.strip() == s and s and "*" not in s for s in values):
             raise ValueError("请使用明确的列表")
         data[key] = tuple(values)
+    data["timeouts"] = _settings(Timeouts, data.get("timeouts", {}))
+    data["short_voice"] = _settings(ShortVoice, data.get("short_voice", {}))
     cfg = Config(**data)
     if any(type(s) is not bool for s in (cfg.dry_run, cfg.learn, cfg.voice)):
         raise ValueError("开关必须使用布尔值")

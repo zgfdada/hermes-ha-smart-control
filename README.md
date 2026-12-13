@@ -6,7 +6,7 @@
 
 第一次遇到这句话，插件用一次模型请求把它拆成两步。插件检查设备范围，按顺序关灯、开灯，并向 HA 核对结果。确认成功后，同一用户再说一遍，就能跳过语义模型。**每次都重新读取设备状态。**
 
-[快速体验](#一分钟离线体验) · [配置示例](config.example.toml) · [安装 Skill](skills/hermes-ha-smart-control/SKILL.md) · [SQLite 使用说明](docs/database.md) · [开发与测试](README_CODE.md)
+[快速体验](#一分钟离线体验) · [配置示例](config.example.toml) · [语音、超时和重试](docs/voice.md) · [安装 Skill](skills/hermes-ha-smart-control/SKILL.md) · [SQLite 使用说明](docs/database.md) · [开发与测试](README_CODE.md)
 
 ## 一分钟离线体验
 
@@ -66,7 +66,11 @@ flowchart TD
 
 上轮摘要只在当前网关进程内保留，最多回看 2 小时。重启、目录或权限变化后请重新说出目标。涉及多步、温控、未确认操作或指代不清时，请直接说出设备名。短期摘要不写进 SQLite，语义模型只收到本句和静态目录。
 
-**语音默认关闭。** 已使用 Hermes 语音转写的用户，可在 `config.toml` 顶层设置 `voice = true`，先用预演验证。语音也要说出配置的前缀，例如“家居，书房有哪些灯开着”。只接受经过鉴权且标识匹配的私聊转写。插件不会读取录音文件、替你选择云端服务或上传音频。详见[语音接入说明](docs/voice.md)。
+**语音默认关闭。** 已使用 Hermes 转写的用户，可在 `config.toml` 顶层设置 `voice = true`，先用预演验证。语音也要说出配置的前缀，例如“家居，书房有哪些灯开着”。只接受经过鉴权且标识匹配的私聊转写。
+
+**可选的 OpenAI 短语音策略随插件安装。** 当前网关已开启 OpenAI 转写时，可在 `[short_voice]` 下设 `enabled = true`。该策略作用于这个网关的所有入站语音，包括普通聊天。30 秒以内的录音总共等待约 12 秒，单次网络超时最多 6 秒。连接异常或请求超时且剩余时间超过 1.5 秒时，立即重试一次。长录音保留原网络超时。开启后，OpenAI 转写失败不再尝试本地引擎。插件不切换服务商、不复制密钥。
+
+语音转写完成后，家居处理另有 20 秒预算。`[timeouts]` 可调整家居、HA、语义模型和建连超时。设备写入不自动重发。详见[配置、验证与回退](docs/voice.md)。
 
 ## 安装到 Hermes
 
@@ -77,8 +81,14 @@ flowchart TD
 ```bash
 hermes plugins install zgfdada/hermes-ha-smart-control --no-enable
 cd "${HERMES_HOME:-$HOME/.hermes}/plugins/hermes-ha-smart-control"
-python -m ha_smart init
 ```
+
+进入目录后，首次初始化任选一种方式。两种方式都保留预演模式和空授权名单，不覆盖已有配置。
+
+| 用途 | 命令 |
+| --- | --- |
+| 先用文字 | `python -m ha_smart init` |
+| 已有 OpenAI 转写，一起启用家居语音和短语音策略 | `python -m ha_smart init --openai-voice` |
 
 以上是 Bash 示例，Windows 请切换到安装命令显示的插件目录。若用多个配置，确保命令行与网关的 `HERMES_HOME` 一致。已有本地克隆时也可以按 [Hermes 插件说明](https://hermesagent.com/docs/user-guide/features/plugins) 将项目放到该配置的 `plugins/hermes-ha-smart-control`，选择一种安装方式即可。
 
@@ -88,7 +98,7 @@ python -m ha_smart init
 
 ### 2. 配置自己的家庭
 
-编辑 `init` 显示的 `config.toml`。配置独立于源码，默认目录为 `~/.hermes/ha-smart-control/`。先限制在一个房间，下面的 ID、房间和模型名需要替换。
+编辑 `init` 显示的 `config.toml`。配置独立于源码，默认目录为 `~/.hermes/ha-smart-control/`。先限制在一个房间，下面的 ID、房间和模型名需要替换。使用语音预设时，保留生成的 `voice = true` 和 `[short_voice]` 配置。
 
 ```toml
 url = "http://homeassistant.local:8123"
@@ -148,9 +158,11 @@ hermes plugins enable hermes-ha-smart-control
 hermes plugins list
 ```
 
-若网关提示需要重新加载，请安排适合的维护时间。先在授权私聊中发送“家居，书房的灯开着吗”，确认设备选择和返回内容，再由操作者将 `dry_run` 改为 `false`。配置在下一条消息重新读取。只有实控模式中已核实且适合复用的请求才学习，目标原本已满足时也会先核实。设置 `learn = false` 同时停止读取和学习词条。
+若网关提示需要重新加载，请安排适合的维护时间。先在授权私聊中发送“家居，书房的灯开着吗”，确认设备选择和返回内容，再由操作者将 `dry_run` 改为 `false`。家居配置在下一条消息重新读取，`[short_voice]` 在网关加载插件时读取。只有实控模式中已核实且适合复用的请求才学习，目标原本已满足时也会先核实。设置 `learn = false` 同时停止读取和学习词条。
 
-## 从 v0.1.0 升级
+## 从 v0.1.0 或 v0.2.0 升级
+
+v0.3.0 保留旧配置的行为。无需重新初始化。要使用短语音策略，请按[语音接入说明](docs/voice.md)合并配置，避免重复安装相同用途的插件。
 
 备份插件目录外的配置和 SQLite 文件，记录旧提交。更新代码后用网关的 Python 重新执行 `hermes plugins doctor .`、`python -m ha_smart doctor` 和预演，再让网关加载新版。已有词条可以继续使用，无需重建数据库。若手动复制过 Skill，请比较新旧内容，再决定是否替换本地副本。`install-skill` 不覆盖已有文件。
 

@@ -8,6 +8,8 @@ from http.client import HTTPConnection, HTTPSConnection
 from urllib.parse import urlsplit
 from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
+from .config import Timeouts
+
 
 class ModelError(RuntimeError):
     """Safe to show to the caller. Never attach upstream bodies or user text."""
@@ -21,13 +23,17 @@ class _NoRedirect(HTTPRedirectHandler):
 class _Dial:
     """Retry only an unsuccessful TCP dial, before any model request bytes."""
 
+    def __init__(self, *args, connect_timeout=Timeouts.connect, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.connect_timeout = connect_timeout
+
     def connect(self):
         deadline = time.monotonic() + self.timeout
         for attempt in range(2):
             left = deadline - time.monotonic()
             if left <= 0:
                 raise TimeoutError
-            self.timeout = min(3.5, left)
+            self.timeout = min(self.connect_timeout, left)
             try:
                 super().connect()
             except (TimeoutError, ConnectionRefusedError):
@@ -52,12 +58,13 @@ class _ModelHTTPSConnection(_Dial, HTTPSConnection):
 
 class _ModelHTTP(HTTPHandler):
     def http_open(self, req):
-        return self.do_open(_ModelHTTPConnection, req)
+        return self.do_open(_ModelHTTPConnection, req, connect_timeout=req.connect_timeout)
 
 
 class _ModelHTTPS(HTTPSHandler):
     def https_open(self, req):
-        return self.do_open(_ModelHTTPSConnection, req, context=self._context)
+        return self.do_open(_ModelHTTPSConnection, req, context=self._context,
+                            connect_timeout=req.connect_timeout)
 
 
 _INSTRUCTIONS = """
@@ -225,14 +232,16 @@ def _parse(raw, entities):
 class Model:
     """Pass an API root including the version, e.g. https://api.openai.com/v1."""
 
-    def __init__(self, base_url: str, api_key: str, model: str, timeout: float = 9):
+    def __init__(self, base_url: str, api_key: str, model: str, timeout: float = Timeouts.model,
+                 connect_timeout: float = Timeouts.connect):
         try:
             _require(not re.search(r"[\x00-\x20\x7f\\?#]", base_url))
             url = urlsplit(base_url)
             _require(url.hostname and url.username is None and url.port != 0)
             local = url.hostname in ("localhost", "127.0.0.1", "::1")
             _require(url.scheme == "https" or (local and url.scheme == "http"))
-            _require(type(timeout) in (int, float) and math.isfinite(timeout) and timeout > 0)
+            for seconds in (timeout, connect_timeout):
+                _require(type(seconds) in (int, float) and math.isfinite(seconds) and seconds > 0)
             _require(isinstance(api_key, str) and re.fullmatch(r"[!-~]+", api_key))
             _require(isinstance(model, str) and model.strip())
         except Exception:
@@ -241,6 +250,7 @@ class Model:
         self.key = api_key
         self.model = model
         self.timeout = timeout
+        self.connect_timeout = connect_timeout
 
     def __call__(self, text: str, catalog: list[dict]) -> dict:
         try:
@@ -256,6 +266,7 @@ class Model:
             request = Request(self.url, data=json.dumps(payload, ensure_ascii=False).encode(),
                               headers={"Content-Type": "application/json",
                                        "Authorization": "Bearer " + self.key})
+            request.connect_timeout = self.connect_timeout
             opener = build_opener(_NoRedirect(), _ModelHTTP(), _ModelHTTPS())
             with opener.open(request, timeout=self.timeout) as response:
                 raw = response.read(1_048_577)

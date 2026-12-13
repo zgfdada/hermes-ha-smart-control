@@ -4,8 +4,42 @@ import os
 import shutil
 import sys
 import tempfile
+import wave
 from pathlib import Path
 from unittest.mock import patch
+
+
+def check_stt(home):
+    """Run the real Hermes clip reader and client factory, replacing only the network."""
+    from gateway import run_inbound_transcription as inbound
+    from speech.transcription.cloud import _with_openai_client
+
+    calls = []
+
+    def recognize(path, *_):
+        def result(client):
+            if len(calls) == 1:
+                return {"success": False, "error": "Connection error: simulated"}
+            return {"success": True, "transcript": "家居，书房有哪些灯开着"}
+        return _with_openai_client("test", None, path, "openai", result)
+
+    def no_local(*args):
+        raise AssertionError("unexpected local recognition")
+
+    def client(**kw):
+        calls.append((kw["timeout"], kw["max_retries"]))
+        return object()
+
+    with patch("openai.OpenAI", side_effect=client):
+        for duration in (1, 31):
+            clip = home / f"synthetic-{duration}.wav"
+            with wave.open(str(clip), "wb") as stream:
+                stream.setparams((1, 2, 8000, 0, "NONE", ""))
+                stream.writeframes(bytes(16000 * duration))
+            out, _ = asyncio.run(inbound.transcribe_one_clip(str(clip), recognize, no_local))
+            assert out == "家居，书房有哪些灯开着"
+    assert calls == [(6, 0), (6, 0), (45, 1)], calls
+    print("Hermes STT OK, short retry then long clip, SDK (timeout, retries)", calls)
 
 
 def smoke():
@@ -20,6 +54,16 @@ def smoke():
         for file in ("__init__.py", "plugin.yaml"):
             shutil.copyfile(repo / file, plugin / file)
         shutil.copytree(repo / "ha_smart", plugin / "ha_smart", ignore=shutil.ignore_patterns("__pycache__"))
+        cfg = home / "ha-smart-control"
+        cfg.mkdir()
+        (cfg / "config.toml").write_text(
+            'url="http://localhost:8123"\nsenders=["telegram:7"]\n'
+            'dry_run=false\nvoice=true\nareas=["书房","玄关"]\n'
+            '[short_voice]\nenabled=true\n', encoding="utf-8")
+        (home / "config.yaml").write_text(
+            'stt:\n  enabled: true\n  provider: openai\n  openai:\n'
+            '    timeout: 45\n    max_retries: 1\nplugins:\n  hook_callback_timeout: 10\n',
+            encoding="utf-8")
         from hermes_cli.plugins import PluginManager, VALID_HOOKS
         from hermes_cli.plugins_manifest import parse_manifest_file
         from gateway.run_inbound_consumer import POST_ADMISSION_HOOK
@@ -35,11 +79,8 @@ def smoke():
         assert module.root() == home / "ha-smart-control"
         sys.path.insert(0, str(repo))
         from ha_smart.demo import FakeHome, EXAMPLES, interpret
-        cfg = module.root()
-        cfg.mkdir(exist_ok=True)
-        (cfg / "config.toml").write_text(
-            'url="http://localhost:8123"\nsenders=["telegram:7"]\n'
-            'dry_run=false\nvoice=true\nareas=["书房","玄关"]\n', encoding="utf-8")
+        assert module.hook_budget(20) == 9
+        check_stt(home)
         fake = FakeHome()
         calls = []
 

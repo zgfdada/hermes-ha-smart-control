@@ -42,6 +42,36 @@ def answer(mode="control", actions=None, remember=True, **extra):
     })
 
 
+class ConnectionTests(unittest.TestCase):
+    def test_second_dial_uses_remaining_budget(self):
+        from ha_smart.model import _ModelHTTPConnection
+
+        conn = _ModelHTTPConnection("fixture.example", timeout=2, connect_timeout=1.25)
+        sock = Mock()
+        conn._create_connection = Mock(side_effect=[TimeoutError(), sock])
+        with patch("ha_smart.model.time.monotonic", side_effect=[0, 0, 1.25, 1.5]):
+            conn.request("POST", "/responses", body=b"payload")
+        self.assertEqual([call.args[1] for call in conn._create_connection.call_args_list],
+                         [1.25, 0.75])
+        sock.settimeout.assert_called_once_with(0.5)
+
+    def test_per_request_dial_limit_stays_within_model_budget(self):
+        # Exercise the actual urllib handlers, without touching DNS or opening a socket.
+        with patch("urllib.request.getproxies", return_value={}), \
+                patch("socket.create_connection", side_effect=TimeoutError()) as dial:
+            for url in (ROOT, "http://localhost:9000/v1"):
+                custom = Model(url, "example", "example", timeout=8, connect_timeout=1.25)
+                default = Model(url, "example", "example")
+                capped = Model(url, "example", "example", timeout=2, connect_timeout=5)
+                for model, seconds in ((custom, 1.25), (default, 3.5), (capped, 2)):
+                    dial.reset_mock()
+                    with patch("ha_smart.model.time.monotonic", return_value=10), \
+                            self.assertRaises(ModelError):
+                        model("测试", CATALOG)
+                    self.assertEqual([call.args[1] for call in dial.call_args_list],
+                                     [seconds, seconds])
+
+
 class ModelTests(unittest.TestCase):
     def setUp(self):
         mocked = patch("ha_smart.model.build_opener")
@@ -140,9 +170,11 @@ class ModelTests(unittest.TestCase):
                     "https://provider.example?secret", "file:///test", "https://bad\nhost/"):
             with self.assertRaises(ModelError):
                 Model(url, "example", "example")
-        for timeout in (0, math.nan, math.inf, -1):
+        for timeout in (0, math.nan, math.inf, -1, True, "2"):
             with self.assertRaises(ModelError):
                 Model(ROOT, "example", "example", timeout)
+            with self.assertRaises(ModelError):
+                Model(ROOT, "example", "example", connect_timeout=timeout)
         for catalog in (CATALOG[:1]*2, [dict(CATALOG[0],name={"secret":"data"})]):
             with self.assertRaises(ModelError):
                 self.model("测试", catalog)

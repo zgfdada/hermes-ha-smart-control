@@ -1,16 +1,44 @@
 import asyncio
 import inspect
 import importlib.util
+import sys
 import tempfile
 import threading
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from ha_smart import gateway
-from ha_smart.config import Config
+from ha_smart.config import Config, Timeouts, load
 from ha_smart.demo import FakeHome, EXAMPLES, interpret
+from ha_smart.ha import HomeAssistantError
+from ha_smart.model import ModelError
+
+
+class ServiceTests(unittest.TestCase):
+    def test_profile_timeouts_reach_ha_and_model_transports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "config.toml").write_text(
+                'url="http://localhost:8123"\nmodel="example"\n'
+                '[timeouts]\nha=2.25\nmodel=7.5\nconnect=1.25\n', encoding="utf-8")
+            with patch.object(gateway, "secrets", return_value=("ha-example", "model-example")):
+                ha, infer = gateway.services(directory, load(directory))
+            with patch.object(ha._http, "open", side_effect=TimeoutError()) as send:
+                with self.assertRaises(HomeAssistantError):
+                    ha.service("light", "turn_on", ["light.test"], {})
+                send.assert_called_once()
+                self.assertEqual(send.call_args.kwargs["timeout"], 2.25)
+            with patch("ha_smart.model.build_opener") as build:
+                send = build.return_value.open
+                send.side_effect = TimeoutError()
+                with self.assertRaises(ModelError):
+                    infer("试灯", [{"entity_id": "light.test"}])
+                send.assert_called_once()
+                self.assertEqual(send.call_args.kwargs["timeout"], 7.5)
+                self.assertEqual(send.call_args.args[0].connect_timeout, 1.25)
 
 
 class GatewayTest(unittest.IsolatedAsyncioTestCase):
@@ -39,6 +67,21 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("重复", (await self.send())["reply"])
         self.assertEqual(len(self.home.writes), 2)
 
+    async def test_shorter_hermes_hook_never_leaves_a_late_write(self):
+        manager = SimpleNamespace(_resolve_hook_callback_timeout=lambda: 0.5)
+        with patch.dict(sys.modules, {"hermes_cli.plugins": manager}), \
+                patch.object(gateway, "load", return_value=replace(self.cfg, voice=True)):
+            self.assertIn("超时", (await self.send())["reply"])
+            await self.send(text="", session_key="test", message_id="20")
+            self.assertIn("超时", self.voice()["message"])
+            self.assertFalse(self.home.writes)
+
+    def test_limit_within_hermes_callback_and_allow_unbounded_host(self):
+        for outer, expected in ((30, 20), (10, 9), (0, 20)):
+            manager = SimpleNamespace(_resolve_hook_callback_timeout=lambda: outer)
+            with patch.dict(sys.modules, {"hermes_cli.plugins": manager}):
+                self.assertEqual(gateway.hook_budget(20), expected)
+
     async def test_other_chats_and_ordinary_messages(self):
         self.assertIsNone(await self.send(text="早上好"))
         self.assertIsNone(await self.send(text="/help"))
@@ -55,28 +98,42 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.home.writes)
 
     async def test_deadline_prevents_late_write(self):
-        flag = threading.Event()
-        done = threading.Event()
+        cfg = replace(self.cfg, timeouts=Timeouts(gateway=13))
+        started = threading.Event()
+        release = threading.Event()
+        completed = asyncio.get_running_loop().create_future()
+        wait_for = asyncio.wait_for
 
         def slow(text, catalog):
-            flag.wait(2)
-            done.set()
+            started.set()
+            if not release.wait(10):
+                raise RuntimeError("test did not release inference")
             return interpret(text, catalog)
 
-        with patch.object(gateway, "services", return_value=(self.home, slow)), \
-             patch.object(gateway, "BUDGET", 0.08):
-            result = await self.send()
-            flag.set()
-            await asyncio.to_thread(done.wait, 2)
-            self.assertEqual(result["action"], "handled")
+        async def expire_during_inference(work, timeout):
+            self.assertTrue(await asyncio.to_thread(started.wait, 5))
+            self.assertTrue(0 < timeout <= cfg.timeouts.gateway)
+            return await wait_for(work, timeout=0)
+
+        with patch.object(gateway, "load", return_value=cfg), \
+                patch.object(gateway, "services", return_value=(self.home, slow)), \
+                patch.object(gateway, "_observe", lambda task: completed.set_result(task.result())), \
+                patch.object(asyncio, "wait_for", expire_during_inference):
+            try:
+                result = await self.send()
+            finally:
+                release.set()
+            worker = await wait_for(completed, timeout=5)
+            self.assertIn("超时", result["reply"])
+            self.assertIn("中止", worker["reply"])
             self.assertFalse(self.home.writes)
 
     def test_plugin_registers_only_after_authentication(self):
         entry = Path(__file__).resolve().parents[1] / "__init__.py"
         spec = importlib.util.spec_from_file_location("isolated_hermes_plugin", entry)
         mod = importlib.util.module_from_spec(spec)
-        import sys
-        with patch.dict(sys.modules, {spec.name: mod}):
+        with patch.dict(sys.modules, {spec.name: mod}), \
+                patch.dict("os.environ", {"HERMES_HOME": str(self.directory)}):
             spec.loader.exec_module(mod)
             hooks = {}
             mod.register(type("Context", (), {"register_hook": hooks.__setitem__})())
@@ -150,6 +207,7 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.home.writes)
 
     async def test_voice_deadline_cancels_worker(self):
+        cfg = replace(self.cfg, voice=True, timeouts=Timeouts(gateway=14))
         started = threading.Event()
         release = threading.Event()
         completed = gateway.Future()
@@ -163,11 +221,11 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
 
         def expire_during_inference(timeout):
             # Windows runners may spend the entire short test budget opening SQLite.
-            self.assertEqual(timeout, gateway.BUDGET)
+            self.assertTrue(0 < timeout <= cfg.timeouts.gateway)
             self.assertTrue(started.wait(5))
             return result(timeout=0)
 
-        with patch.object(gateway, "load", return_value=replace(self.cfg, voice=True)), \
+        with patch.object(gateway, "load", return_value=cfg), \
                 patch.object(gateway, "services", return_value=(self.home, delayed)), \
                 patch.object(gateway, "Future", return_value=completed), \
                 patch.object(completed, "result", side_effect=expire_during_inference):

@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import re
+import sys
 import threading
 import time
 from concurrent.futures import Future
@@ -16,7 +17,6 @@ from .model import Model
 from .plan import PlanError
 from .store import Store, digest
 
-BUDGET = 20.0
 _gate = threading.Lock()
 _dialog = Dialog()
 _pending = {}
@@ -25,12 +25,24 @@ _audio = re.compile(r'"([^"\r\n]+)"\r?\n\[User sent audio: [^\]\r\n]+\]')
 log = logging.getLogger(__name__)
 
 
+def hook_budget(requested):
+    """Reserve time to return a handled answer before Hermes abandons the callback."""
+    manager = sys.modules.get("hermes_cli.plugins")
+    resolve = getattr(manager, "_resolve_hook_callback_timeout", None)
+    if callable(resolve):
+        outer = resolve()
+        if outer > 0:
+            return min(requested, max(0, outer - 1))
+    return requested
+
+
 def services(directory, cfg: Config):
     token, key = secrets(directory)
-    ha = HomeAssistant(cfg.url, token, timeout=5)
+    ha = HomeAssistant(cfg.url, token, timeout=cfg.timeouts.ha)
 
     def infer(text, rows):
-        return Model(cfg.base_url, key, cfg.model)(text, rows)
+        return Model(cfg.base_url, key, cfg.model, timeout=cfg.timeouts.model,
+                     connect_timeout=cfg.timeouts.connect)(text, rows)
     return ha, infer
 
 
@@ -86,6 +98,7 @@ def _field(key):
 
 def transcript(*, user_message="", platform="", parent_session_id="", **kwargs):
     """Only accept a single transcript from the previously admitted, text-free DM."""
+    started = time.monotonic()
     if parent_session_id or not isinstance(user_message, str):
         return None
     match = _audio.fullmatch(user_message.strip())
@@ -115,6 +128,9 @@ def transcript(*, user_message="", platform="", parent_session_id="", **kwargs):
         cfg = None
     if cfg != admitted or not cfg.voice or f"{platform}:{sender}" not in cfg.senders:
         return {"action": "block", "message": "配置已变化，请重新确认。"}
+    budget = hook_budget(cfg.timeouts.gateway)
+    if budget <= time.monotonic() - started:
+        return {"action": "block", "message": "网关超时设置过短，本次未执行。"}
     cancel = threading.Event()
     # A slow synchronous adapter may finish after the hook. Its answer cannot be
     # delivered twice and the cancellation check still guards subsequent writes.
@@ -128,7 +144,7 @@ def transcript(*, user_message="", platform="", parent_session_id="", **kwargs):
 
     threading.Thread(target=copy_context().run, args=(worker,), daemon=True).start()
     try:
-        result = completed.result(timeout=BUDGET)
+        result = completed.result(timeout=max(0, budget - (time.monotonic() - started)))
     except TimeoutError:
         cancel.set()
         return {"action": "block", "message": "请求超时，请先核对设备状态，勿重复下发。"}
@@ -138,6 +154,7 @@ def transcript(*, user_message="", platform="", parent_session_id="", **kwargs):
 
 
 async def consume(*, platform="", source=None, text="", message_id=None, session_key="", **kwargs):
+    started = time.monotonic()
     if not isinstance(text, str) or text.lstrip().startswith("/"):
         return None
     directory = root()
@@ -176,11 +193,14 @@ async def consume(*, platform="", source=None, text="", message_id=None, session
         query = query[len(cfg.prefix):].lstrip(" ，,：:")
     if not query:
         return _handled("请补充要查询或控制的设备。")
+    budget = hook_budget(cfg.timeouts.gateway) - (time.monotonic() - started)
+    if budget <= 0:
+        return _handled("网关超时设置过短，本次未执行。")
     cancel = threading.Event()
     work = asyncio.create_task(asyncio.to_thread(
         _process, directory, cfg, query, owner, str(message_id or ""), cancel, session_key))
     try:
-        return await asyncio.wait_for(asyncio.shield(work), BUDGET)
+        return await asyncio.wait_for(asyncio.shield(work), budget)
     except (TimeoutError, asyncio.CancelledError):
         # A timed-out hook normally falls through to the next model. Consume it instead.
         cancel.set()

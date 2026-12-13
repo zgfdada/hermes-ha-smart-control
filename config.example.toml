@@ -15,3 +15,21 @@ entities = [] # 例如 ["light.desk", "light.entry"]
 
 [aliases]
 # "light.desk" = ["台灯", "阅读灯"]
+
+# 以下时间单位均为秒。家居处理从收到文字或转写结果开始，须给 Hermes 外层钩子留出时间。
+[timeouts]
+gateway = 20       # 家居处理总等待
+ha = 5             # HA 单次网络操作，设备写入不重发
+model = 9          # 独立语义请求的网络超时
+connect = 3.5      # 每次建连上限，未建立连接时最多重连一次
+
+# 只用于已选择 OpenAI 转写的 Hermes 网关。开启后影响本配置的所有入站语音。
+# 与顶层 voice 独立。修改后重新加载网关，详见 docs/voice.md。
+[short_voice]
+enabled = false
+max_duration = 30
+total = 12         # 包含时长探测、预处理和重试
+attempt = 6        # 单次网络超时上限
+retries = 1        # 可设为 0 或 1
+retry_delay = 0    # 0 表示立即重试
+min_remaining = 1.5 # 扣除间隔后剩余时间须大于此值

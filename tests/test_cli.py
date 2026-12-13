@@ -41,6 +41,21 @@ class CLITest(unittest.TestCase):
         if os.name == "posix":
             self.assertEqual(cfg.stat().st_mode & 0o077, 0)
 
+    def test_openai_voice_preset_keeps_preview_and_existing_provider(self):
+        profile = self.directory.parent / "config.yaml"
+        profile.write_bytes(b"stt:\n  provider: local\n")
+        with contextlib.redirect_stdout(io.StringIO()) as help_text, self.assertRaises(SystemExit):
+            cli.main(["init", "--help"])
+        self.assertIn("--openai-voice", help_text.getvalue())
+        self.assertEqual(self.invoke("init", "--openai-voice")[0], 0)
+        cfg = load(self.directory)
+        self.assertTrue(cfg.voice and cfg.short_voice.enabled)
+        self.assertTrue(cfg.dry_run)
+        self.assertFalse(cfg.senders)
+        self.assertEqual(profile.read_bytes(), b"stt:\n  provider: local\n")
+        self.assertEqual(self.invoke("init")[0], 1)
+        self.assertEqual(load(self.directory), cfg)
+
     def test_preview_remains_read_only_even_when_enabled(self):
         from ha_smart.demo import FakeHome, EXAMPLES, interpret
         self.invoke("init")
@@ -76,3 +91,41 @@ class CLITest(unittest.TestCase):
             code, msg = self.invoke("doctor")
         self.assertNotEqual(code, 0)
         self.assertNotIn("fake-secret-for-test", msg)
+
+    def test_existing_config_has_no_implicit_voice_policy(self):
+        self.invoke("init")
+        path = self.directory / "config.toml"
+        self.assertIn("[short_voice]", path.read_text(encoding="utf-8"))
+        path.write_text('url="http://localhost:8123"\nvoice=true\n', encoding="utf-8")
+        cfg = load(self.directory)
+        self.assertFalse(cfg.short_voice.enabled)
+        self.assertEqual((cfg.timeouts.gateway, cfg.timeouts.model, cfg.timeouts.connect,
+                          cfg.timeouts.ha), (20, 9, 3.5, 5))
+        self.assertIn("短语音策略 关闭", self.invoke("doctor")[1])
+
+    def test_timeout_options_offline(self):
+        self.invoke("init")
+        path = self.directory / "config.toml"
+        path.write_text('url="http://localhost:8123"\n[timeouts]\ngateway=17\nha=3.5\n'
+                        'model=8\nconnect=2\n[short_voice]\nenabled=true\n'
+                        'max_duration=20\ntotal=10\nattempt=4\nretries=0\n',
+                        encoding="utf-8")
+        code, msg = self.invoke("doctor")
+        self.assertIn("家居 17s", msg)
+        self.assertIn("短语音 20s", msg)
+        self.assertIn("重试 0 次", msg)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(load(self.directory).timeouts.ha, 3.5)
+
+    def test_reject_invalid_timeout_settings(self):
+        self.invoke("init")
+        for item in ("timeouts=3", "timeouts.gateway=nan", "timeouts.model=true",
+                     "timeouts.ha=0", "timeouts.connect=-1", "timeouts.mistake=5",
+                     "short_voice.enabled=1", "short_voice.attempt=inf", "short_voice.retries=2",
+                     "short_voice.retries=false", "short_voice.retry_delay=-1",
+                     "short_voice.max_duration=0", "short_voice.min_remaining=-1",
+                     "short_voice.retry_delai=1", "short_voice.total=0", "timeouts.gateway=1e30"):
+            with self.subTest(item=item), self.assertRaises(ValueError):
+                (self.directory / "config.toml").write_text(
+                    'url="http://localhost:8123"\n' + item, encoding="utf-8")
+                load(self.directory)

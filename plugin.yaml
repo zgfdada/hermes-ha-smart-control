@@ -1,5 +1,5 @@
 name: hermes-ha-smart-control
-version: "0.2.0"
+version: "0.3.0"
 kind: standalone
 author: zgfdada
 label: HA Smart Control

@@ -37,6 +37,19 @@ def doctor(directory, cfg):
         "HA 令牌": bool(token), "模型密钥和名称": bool(key and cfg.model),
         "授权用户": bool(cfg.senders), "实控范围": bool(cfg.areas or cfg.entities),
     }
+    t = cfg.timeouts
+    print("家居语音入口", "开启" if cfg.voice else "关闭")
+    print(f"超时设置 家居 {t.gateway:g}s，HA {t.ha:g}s，语义模型 {t.model:g}s，建连 {t.connect:g}s")
+    p = cfg.short_voice
+    if p.enabled:
+        from .short_voice import diagnose
+        print(f"短语音 {p.max_duration:g}s 以内，总等待 {p.total:g}s，单次 {p.attempt:g}s，"
+              f"重试 {p.retries} 次，间隔 {p.retry_delay:g}s，剩余须超过 {p.min_remaining:g}s")
+        ok, reason = diagnose()
+        checks["短语音策略"] = ok
+        print(reason)
+    else:
+        print("短语音策略 关闭")
     for label, ok in checks.items():
         print(label, "就绪" if ok else "待配置或检查")
     print("运行方式", "只读预演" if cfg.dry_run else "允许实控")
@@ -47,7 +60,10 @@ def doctor(directory, cfg):
 def main(args=None):
     parser = argparse.ArgumentParser(description="Hermes HA Smart Control")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("init", "credentials", "doctor", "sync", "status", "demo", "install-skill", "watch"):
+    commands.add_parser("init").add_argument(
+        "--openai-voice", action="store_true",
+        help="预设家居语音入口和当前网关的 OpenAI 短语音策略，保留预演，不修改 Hermes 服务商")
+    for name in ("credentials", "doctor", "sync", "status", "demo", "install-skill", "watch"):
         commands.add_parser(name)
     for name in ("preview", "forget"):
         commands.add_parser(name).add_argument("text")
@@ -60,7 +76,17 @@ def main(args=None):
     directory = root()
     try:
         if cmd == "init":
-            _create(directory / "config.toml", (BASE / "config.example.toml").read_bytes())
+            sample = (BASE / "config.example.toml").read_text(encoding="utf-8")
+            if opts.openai_voice:
+                # Edit only the packaged template and keep its inline setup instructions.
+                for flag in ("voice", "enabled"):
+                    switch = f"\n{flag} = false"
+                    if sample.count(switch) != 1:
+                        raise ValueError("语音预设模板不匹配")
+                    sample = sample.replace(switch, f"\n{flag} = true")
+            _create(directory / "config.toml", sample.encode("utf-8"))
+            if opts.openai_voice:
+                print("已预设家居语音与当前网关的短语音策略，保留预演。请核对现有 OpenAI 转写配置并运行 doctor。")
             return 0
         if cmd == "install-skill":
             _create(directory.parent / "skills" / "home-automation" / NAME / "SKILL.md",
