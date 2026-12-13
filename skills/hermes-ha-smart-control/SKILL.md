@@ -16,7 +16,7 @@ license: MIT
 2. 确认 Python 3.11 或以上。运行 `python -m ha_smart demo`，检查第二次模拟解析次数为 0。用目标网关环境检查 `python -c "import websockets; print(websockets.__version__)"`。缺少依赖时按项目 requirements.txt 在该环境安装，不强行覆盖托管环境。
 3. 执行 `python -m ha_smart init`。已有文件时只读核对。实际配置位置由命令输出确定，一般为目标 Hermes 配置目录下的 `ha-smart-control/config.toml`。填写 HA 根地址、支持 Responses API 的模型服务根地址和模型名。按用户授权设定私聊发送者、房间或实体，维持 `dry_run = true` 和明确的触发前缀。
 4. 由用户在本机交互终端运行 `python -m ha_smart credentials`，或在网关及 CLI 环境中配置 `HA_SMART_TOKEN` 和 `HA_SMART_API_KEY`。不要要求用户把密钥贴进聊天，不打印凭据或整份环境。授权列表不能使用通配符。
-5. 执行 `python -m ha_smart doctor`。若 Hermes 没有 `post_gateway_admission`，停止启用，说明需要兼容版本。不要改为鉴权前拦截。
+5. 在插件根目录用 `hermes plugins doctor .` 检查运行时注册，确认成功注册 1 个钩子。用 `python -m ha_smart doctor` 检查本地配置和依赖。任一步骤失败都先修复再继续。若 Hermes 没有 `post_gateway_admission`，停止启用，说明需要兼容版本。不要改为鉴权前拦截。
 6. 用户同意访问 HA 后执行 `python -m ha_smart sync` 和 `python -m ha_smart status`。说明未命中时模型会收到原话、授权范围内的名称和别名。确认外发范围后，以实际房间名执行 `python -m ha_smart preview "书房的灯开着吗"`，不使用真实开关动作验收。
 7. 经授权执行 `hermes plugins enable hermes-ha-smart-control`，检查 `hermes plugins list` 和网关加载结果。如需中断已有服务，提前说明影响并取得确认。先通过已授权私聊发送带前缀的状态查询。只有在用户明确允许实控时才将 `dry_run` 改为 `false`。预演模式不学习，正式模式验证成功后才学习。
 

@@ -55,6 +55,21 @@ class CLITest(unittest.TestCase):
             self.assertIn("模拟执行", out)
             self.assertIn('"phrases": 0', self.invoke("status")[1])
 
+    def test_skill_install_never_overwrites_edited_copy(self):
+        self.assertEqual(self.invoke("install-skill")[0], 0)
+        path = (self.directory.parent / "skills" / "home-automation" /
+                "hermes-ha-smart-control" / "SKILL.md")
+        self.assertIn("name: hermes-ha-smart-control", path.read_text(encoding="utf-8"))
+        path.write_text("custom", encoding="utf-8")
+        self.assertEqual(self.invoke("install-skill")[0], 1)
+        self.assertEqual(path.read_text(encoding="utf-8"), "custom")
+
+    def test_local_checks_point_to_official_runtime_check(self):
+        self.invoke("init")
+        code, msg = self.invoke("doctor")
+        self.assertIn("hermes plugins doctor .", msg)
+        self.assertNotEqual(code, 0)
+
     def test_secret_values_never_in_output(self):
         self.invoke("init")
         with patch.dict(os.environ, {"HA_SMART_TOKEN": "fake-secret-for-test"}):

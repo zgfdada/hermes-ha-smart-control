@@ -13,7 +13,7 @@
 
 | 现象 | 优先检查 |
 | --- | --- |
-| 演示成功，网关无反应 | `hermes plugins list`、目标配置、Python 环境、`doctor`、私聊 ID 和前缀。确认运行版本支持鉴权后处理 |
+| 演示成功，网关无反应 | 用 `hermes plugins doctor .` 核对运行时注册，用 `hermes plugins list` 核对启用情况。再核对 `python -m ha_smart doctor`、目标配置、私聊 ID 和前缀 |
 | 无法同步 | HA 根地址、证书、令牌、WebSocket 代理、注册表权限、范围是否为空，检查是否用错虚拟环境 |
 | 目录中没有目标 | HA 是否注册了该实体、是否隐藏或禁用、区域是否来自设备。组成员必须全部在范围内 |
 | 模型失败 | 根地址含版本号且支持非流式 Responses，模型允许 JSON 文本输出，服务商没有要求额外认证 |

@@ -94,6 +94,14 @@ entities = []
 
 ### 3. 验证后启用
 
+在插件根目录运行 Hermes 官方检查，确认插件成功注册 1 个钩子。若报告不支持 `post_gateway_admission`，请先使用兼容的 Hermes 版本。
+
+```bash
+hermes plugins doctor .
+```
+
+接着配置凭据并检查本地设置。
+
 ```bash
 python -m ha_smart credentials
 python -m ha_smart doctor

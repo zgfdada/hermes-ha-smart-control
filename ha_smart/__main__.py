@@ -31,21 +31,16 @@ def doctor(directory, cfg):
         websocket_ok = bool(connect) and 15 <= int(version("websockets").split(".")[0]) < 17
     except ImportError:
         websocket_ok = False
-    try:
-        from hermes_cli.plugins import VALID_HOOKS
-        gateway_ok = "post_gateway_admission" in VALID_HOOKS
-    except ImportError:
-        gateway_ok = False
     token, key = secrets(directory)
     checks = {
-        "Hermes 支持鉴权后处理": gateway_ok, "WebSocket 客户端": websocket_ok,
+        "WebSocket 客户端": websocket_ok,
         "HA 令牌": bool(token), "模型密钥和名称": bool(key and cfg.model),
         "授权用户": bool(cfg.senders), "实控范围": bool(cfg.areas or cfg.entities),
     }
     for label, ok in checks.items():
         print(label, "就绪" if ok else "待配置或检查")
     print("运行方式", "只读预演" if cfg.dry_run else "允许实控")
-    print("以上为本地检查，不验证远端权限。")
+    print("以上仅检查本地配置和依赖。请在插件根目录用 hermes plugins doctor . 验证网关兼容性。")
     return 0 if all(checks.values()) else 1
 
 
