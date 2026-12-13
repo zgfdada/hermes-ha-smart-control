@@ -1,0 +1,16 @@
+# 首次安装仅预演。将示例地址、用户和设备替换为自己的配置。
+url = "http://homeassistant.local:8123"
+base_url = "https://api.openai.com/v1"
+model = ""  # 支持 Responses API 的模型名称
+senders = []  # 例如 ["telegram:123456789"]，仅私聊
+prefix = "家居"  # 专用机器人可设为 ""。届时未命中词库的普通消息也会发往解析模型。
+dry_run = true
+learn = true
+refresh_hours = 24
+
+# 两项都填时取交集。两项都留空时仅可预演，预演会将所有可索引灯光和温控设备的静态目录发给模型。
+areas = []    # 例如 ["书房", "玄关"]
+entities = [] # 例如 ["light.desk", "light.entry"]
+
+[aliases]
+# "light.desk" = ["台灯", "阅读灯"]

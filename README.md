@@ -1,0 +1,147 @@
+# Hermes HA Smart Control
+
+把 Home Assistant 的房间和设备编成一份本地目录，让 Hermes 记住你已经用过的说法。
+
+> 关掉书房的灯，再打开玄关灯。
+
+第一次遇到这句话，插件用一次模型请求把它拆成两步。插件检查设备范围，按顺序关灯、开灯，并向 HA 核对结果。确认成功后，同一用户再说一遍，就能跳过语义模型。**每次都重新读取设备状态。**
+
+[快速体验](#一分钟离线体验) · [配置示例](config.example.toml) · [安装 Skill](skills/hermes-ha-smart-control/SKILL.md) · [SQLite 使用说明](docs/database.md) · [开发与测试](README_CODE.md)
+
+## 一分钟离线体验
+
+也可以直接把下面这句话发给自己的 Hermes。
+
+> 请按 https://github.com/zgfdada/hermes-ha-smart-control 里的安装 Skill 帮我做离线演示。只运行 demo，先别连接我家的设备或模型，也别启用插件。
+
+只需 Python 3.11 或以上。这个示例用模拟模型和虚拟设备，在临时目录创建 SQLite，退出时清理，不访问网络。
+
+```bash
+git clone https://github.com/zgfdada/hermes-ha-smart-control.git
+cd hermes-ha-smart-control
+python -m ha_smart demo
+```
+
+| 输入 | 模拟解析 | 观察结果 |
+| --- | ---: | --- |
+| 关掉书房的灯，再打开玄关灯 | 1 次 | 验证两步操作后学习 |
+| 关掉书房的灯，再打开玄关灯 | 0 次 | 重置模拟灯具后仍能直接执行 |
+| 书房熄灯，玄关点亮 | 1 次 | 同一命令增加第二种说法 |
+| 玄关灯开着吗 | 1 次 | 新查询实时读取状态 |
+
+## 工作方式
+
+```mermaid
+flowchart TD
+    G[Hermes 已鉴权的私聊] --> A{授权与入口匹配}
+    A -->|通过| B{SQLite 有效词条}
+    B -->|命中| D[核对允许的实体与动作]
+    B -->|未命中| C[一次 Responses 语义请求]
+    C -->|明确指令| D
+    C -->|含糊| Q[请用户补充]
+    D --> E[HA 实时状态和组成员检查]
+    E --> F[批量执行或预演]
+    F --> H[读回确认并回复]
+    H -->|正式模式且允许记忆| I[记录新说法]
+```
+
+- **照明**支持 `light` 开关、查询、房间组合、多个动作和分组。可试“除了书桌灯，关掉书房里其他灯”。
+- **温控**支持 `climate` 状态查询和单一目标温度设置。检查设备范围、步长和能力，温度单位以 HA 为准。
+- **目录**包含房间、设备名、实体、别名、组成员和温度能力。隐藏、禁用、未注册及超出范围的实体不参与控制。
+- **词库**按用户、聊天和话题隔离。目录或配置范围发生变化时旧匹配失效。新说法第一次一般仍要解析。模型可能误解语义，先在预演中测试常用说法。
+
+## 安装到 Hermes
+
+目标网关需要支持 [post_gateway_admission](https://github.com/NousResearch/hermes-agent/blob/main/gateway/run_inbound_consumer.py)。插件在网关完成鉴权后处理消息，不修改 Hermes 核心文件，不新开监听端口。请在运行该网关的用户和配置下执行，以下 `python` 指网关实际使用的 Python。
+
+### 1. 安装插件和可选 Skill
+
+```bash
+hermes plugins install zgfdada/hermes-ha-smart-control --no-enable
+cd "${HERMES_HOME:-$HOME/.hermes}/plugins/hermes-ha-smart-control"
+python -m ha_smart init
+```
+
+以上是 Bash 示例，Windows 请切换到安装命令显示的插件目录。若用多个配置，确保命令行与网关的 `HERMES_HOME` 一致。已有本地克隆时也可以按 [Hermes 插件说明](https://hermesagent.com/docs/user-guide/features/plugins) 将项目放到该配置的 `plugins/hermes-ha-smart-control`，选择一种安装方式即可。
+
+同步目录使用 `websockets>=15,<17`。若目标环境没有该依赖，在同一 Python 环境执行 `python -m pip install -r requirements.txt`。托管环境应使用其支持的依赖安装方式。
+
+[安装助手 Skill](skills/hermes-ha-smart-control/SKILL.md) 只负责安装、配置和排障。若 Hermes 没有自动发现它，可运行 `python -m ha_smart install-skill`，已有文件不会被覆盖。日常指令不需要模型先读 Skill。
+
+### 2. 配置自己的家庭
+
+编辑 `init` 显示的 `config.toml`。配置独立于源码，默认目录为 `~/.hermes/ha-smart-control/`。先限制在一个房间，下面的 ID、房间和模型名需要替换。
+
+```toml
+url = "http://homeassistant.local:8123"
+base_url = "https://api.openai.com/v1"
+model = "YOUR_RESPONSES_MODEL"
+senders = ["telegram:123456789"]
+prefix = "家居"
+dry_run = true
+learn = true
+refresh_hours = 24
+areas = ["书房"]
+entities = []
+[aliases]
+"light.desk" = ["阅读灯", "桌边灯"]
+```
+
+- `url` 填 HA 根地址，不带 `/api`。使用有权限读取注册表和状态的 HA 用户，实控还需要对应的服务权限。远程访问使用可信 HTTPS。
+- `base_url` 填支持 [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create) 的服务根路径，代码追加 `/responses`。要求 HTTPS，本机回环地址支持 HTTP。只支持 Chat Completions 的上游不适用。
+- `senders` 采用网关提供的真实平台和用户 ID，仅处理私聊。房间名精确匹配 HA 区域名，两种范围同时设置时取交集。灯组只在所有成员都获准时可用。实控至少选一个房间或实体，建议先按实体授权。
+- 默认使用“家居”前缀，例如“家居，书房有哪些灯开着”。专用机器人可设 `prefix = ""`。这样，所有符合条件的私聊文本在没有命中词库时都可能发给解析模型，普通对话交还 Hermes 后可能多一次模型调用。
+
+### 3. 验证后启用
+
+```bash
+python -m ha_smart credentials
+python -m ha_smart doctor
+```
+
+`credentials` 在终端隐藏输入 HA 长期访问令牌和模型密钥，并写入私有配置目录的 `secrets.toml`。也可在 CLI 和网关环境中提供 `HA_SMART_TOKEN`、`HA_SMART_API_KEY`，环境变量优先，此时跳过 `credentials`。不要通过聊天发送密钥。`doctor` 只检查本地条件。检查失败时先修复再继续。
+
+同步只访问 HA。确认设备数量和预期一致。
+
+```bash
+python -m ha_smart sync
+python -m ha_smart status
+```
+
+预演还会向模型发送原话和所选范围内的静态目录，**不会下发控制，也不会学习**。`areas` 和 `entities` 都留空时，模型会收到所有可索引灯光和温控设备的静态目录。确认范围后再执行这一步。
+
+```bash
+python -m ha_smart preview "书房的灯开着吗"
+```
+
+确认预演结果正确后，再以预演模式启用插件。
+
+```bash
+hermes plugins enable hermes-ha-smart-control
+hermes plugins list
+```
+
+若网关提示需要重新加载，请安排适合的维护时间。先在授权私聊中发送“家居，书房的灯开着吗”，确认设备选择和返回内容，再由操作者将 `dry_run` 改为 `false`。配置在下一条消息重新读取。只有实控模式中已核实且适合复用的请求才学习，目标原本已满足时也会先核实。设置 `learn = false` 同时停止读取和学习词条。
+
+## 日常维护
+
+| 需要做什么 | 命令 |
+| --- | --- |
+| 新增、改名或移动设备后立即刷新 | `python -m ha_smart sync` |
+| 查看实体、模板、说法数量和同步时间 | `python -m ha_smart status` |
+| 无人发消息时也定时同步 | 前台运行 `python -m ha_smart watch`，或由自己的定时器每天执行一次 `sync` |
+| 删除当前配置下所有用户的某句说法 | `python -m ha_smart forget "打开阅读灯"`，不含前缀 |
+| 禁用 | `hermes plugins disable hermes-ha-smart-control` |
+| 卸载 | 先禁用，停止自建的同步任务，再执行 `hermes plugins remove hermes-ha-smart-control` |
+
+默认在收到指令时检查目录年龄，超过 24 小时刷新。实体移动或新增时，主动同步后再执行全屋或按房间控制。插件通过 HA API 直接工作，与其他 HA 工具的授权设置独立。配置多个能控制同一设备的插件时，应避免重复接管同一指令。
+
+## 隐私与边界
+
+**谁能控制什么**取决于网关准入、此插件的授权名单、静态范围和 HA 令牌权限。未由此插件处理的消息仍受其他 Hermes 功能的独立规则约束。未命中时，模型收到当前文字和所选范围内的静态名称、分组、别名等信息。服务端请求设置 `store=false`，实际留存政策取决于模型服务商。实时状态不交给语义模型。
+
+SQLite 会保存成功学习的指令文字、目标和参数。请勿分享数据库、真实配置、聊天记录或备份。删除插件不会自动删除单独存放的配置、数据和手动复制的 Skill。
+
+当前版本提供网关私聊入口和本地 CLI。3D Home、小爱音箱等外部客户端需要另行把文本接入兼容的 Hermes 网关，本仓库不包含专用桥接、语音识别、合成或 Telegram 机器人凭据。普通模型判断并非百分百准确。多步操作可能部分完成，失败时先检查实际状态，插件不会自动重发写请求。
+
+[故障排查与安全说明](docs/operations.md) · [更新日志](CHANGELOG.md) · [MIT 许可](LICENSE)

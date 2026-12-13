@@ -1,0 +1,122 @@
+"""CLI for installation, read-only diagnosis, catalog maintenance and offline demo."""
+import argparse
+import getpass
+import json
+import os
+import sys
+import time
+from dataclasses import replace
+from pathlib import Path
+
+from .config import load, root, secrets
+from .engine import run, sync
+from .gateway import services
+from .store import Store
+
+BASE = Path(__file__).resolve().parents[1]
+NAME = "hermes-ha-smart-control"
+
+
+def _create(path, data):
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as file:
+        file.write(data)
+    print(f"已创建 {path}")
+
+
+def doctor(directory, cfg):
+    try:
+        from websockets.sync.client import connect
+        from importlib.metadata import version
+        websocket_ok = bool(connect) and 15 <= int(version("websockets").split(".")[0]) < 17
+    except ImportError:
+        websocket_ok = False
+    try:
+        from hermes_cli.plugins import VALID_HOOKS
+        gateway_ok = "post_gateway_admission" in VALID_HOOKS
+    except ImportError:
+        gateway_ok = False
+    token, key = secrets(directory)
+    checks = {
+        "Hermes 支持鉴权后处理": gateway_ok, "WebSocket 客户端": websocket_ok,
+        "HA 令牌": bool(token), "模型密钥和名称": bool(key and cfg.model),
+        "授权用户": bool(cfg.senders), "实控范围": bool(cfg.areas or cfg.entities),
+    }
+    for label, ok in checks.items():
+        print(label, "就绪" if ok else "待配置或检查")
+    print("运行方式", "只读预演" if cfg.dry_run else "允许实控")
+    print("以上为本地检查，不验证远端权限。")
+    return 0 if all(checks.values()) else 1
+
+
+def main(args=None):
+    parser = argparse.ArgumentParser(description="Hermes HA Smart Control")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("init", "credentials", "doctor", "sync", "status", "demo", "install-skill", "watch"):
+        commands.add_parser(name)
+    for name in ("preview", "forget"):
+        commands.add_parser(name).add_argument("text")
+    opts = parser.parse_args(args)
+    cmd = opts.command
+    if cmd == "demo":
+        from .demo import demo
+        demo()
+        return 0
+    directory = root()
+    try:
+        if cmd == "init":
+            _create(directory / "config.toml", (BASE / "config.example.toml").read_bytes())
+            return 0
+        if cmd == "install-skill":
+            _create(directory.parent / "skills" / "home-automation" / NAME / "SKILL.md",
+                    (BASE / "skills" / NAME / "SKILL.md").read_bytes())
+            return 0
+        if cmd == "credentials":
+            if not sys.stdin.isatty():
+                print("请在本机交互终端运行，或使用环境变量。")
+                return 1
+            token = getpass.getpass("HA 长期访问令牌（隐藏输入） ").strip()
+            key = getpass.getpass("模型 API Key（隐藏输入） ").strip()
+            if not (token and key):
+                raise ValueError
+            values = f"HA_SMART_TOKEN = {json.dumps(token)}\nHA_SMART_API_KEY = {json.dumps(key)}\n"
+            _create(directory / "secrets.toml", values.encode())
+            return 0
+        cfg = load(directory)
+        if cmd == "doctor":
+            return doctor(directory, cfg)
+        db = Store(directory / "index.sqlite3")
+        if cmd == "status":
+            meta = db.metadata()
+            print(json.dumps({**db.stats(), "synced": meta[2] if meta else None,
+                              "dry_run": cfg.dry_run}))
+        elif cmd == "forget":
+            print("本配置下已删除的同名说法数", db.forget(opts.text))
+        elif cmd == "watch":
+            while True:
+                try:
+                    cfg = load(directory)
+                    count = sync(db, cfg, services(directory, cfg)[0])
+                    print("已同步实体", count, flush=True)
+                except Exception as exc:
+                    print("同步失败，保留原目录", type(exc).__name__, flush=True)
+                time.sleep(cfg.refresh_hours * 3600)
+        else:
+            ha, infer = services(directory, cfg)
+            if cmd == "sync":
+                print("已同步实体", sync(db, cfg, ha))
+            elif cmd == "preview":
+                print(run(db, replace(cfg, dry_run=True, learn=False),
+                          ha, infer, opts.text, "preview").reply)
+        return 0
+    except FileExistsError:
+        print("文件已存在，未覆盖。")
+        return 1
+    except Exception as exc:
+        # Never echo third-party bodies, typed secrets, user text, or config lines.
+        print("操作未完成，请核对配置、依赖和连接。", type(exc).__name__)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

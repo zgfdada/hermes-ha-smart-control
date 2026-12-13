@@ -1,0 +1,8 @@
+name: hermes-ha-smart-control
+version: "0.1.0"
+kind: standalone
+author: zgfdada
+label: HA Smart Control
+description: Home Assistant 私聊控制与本地 SQLite 命令学习
+provides_hooks:
+  - post_gateway_admission
