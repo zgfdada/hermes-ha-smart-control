@@ -150,22 +150,35 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.home.writes)
 
     async def test_voice_deadline_cancels_worker(self):
-        wait = threading.Event()
-        done = threading.Event()
+        started = threading.Event()
+        release = threading.Event()
+        completed = gateway.Future()
+        result = completed.result
 
         def delayed(text, rows):
-            wait.wait(1.0)
-            done.set()
+            started.set()
+            if not release.wait(10):
+                raise RuntimeError("test did not release inference")
             return interpret(text, rows)
+
+        def expire_during_inference(timeout):
+            # Windows runners may spend the entire short test budget opening SQLite.
+            self.assertEqual(timeout, gateway.BUDGET)
+            self.assertTrue(started.wait(5))
+            return result(timeout=0)
 
         with patch.object(gateway, "load", return_value=replace(self.cfg, voice=True)), \
                 patch.object(gateway, "services", return_value=(self.home, delayed)), \
-                patch.object(gateway, "BUDGET", 0.1):
+                patch.object(gateway, "Future", return_value=completed), \
+                patch.object(completed, "result", side_effect=expire_during_inference):
             await self.send(text="", session_key="test", message_id="20")
-            reply = await asyncio.to_thread(self.voice)
-            wait.set()
+            try:
+                reply = await asyncio.to_thread(self.voice)
+            finally:
+                release.set()
+                worker = await asyncio.to_thread(result, timeout=5)
             self.assertIn("超时", reply["message"])
-            self.assertTrue(await asyncio.to_thread(done.wait, 1.0))
+            self.assertIn("中止", worker["reply"])
             self.assertFalse(self.home.writes)
 
     async def test_transcript_rejects_mixed_input_and_child_tasks(self):
