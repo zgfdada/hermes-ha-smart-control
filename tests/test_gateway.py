@@ -4,6 +4,7 @@ import importlib.util
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -79,5 +80,101 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
             spec.loader.exec_module(mod)
             hooks = {}
             mod.register(type("Context", (), {"register_hook": hooks.__setitem__})())
-            self.assertEqual(list(hooks), ["post_gateway_admission"])
+            self.assertEqual(list(hooks), ["post_gateway_admission", "pre_llm_call"])
             self.assertTrue(inspect.iscoroutinefunction(hooks["post_gateway_admission"]))
+
+    async def test_dialog_is_scoped_to_session(self):
+        question = {"mode": "members", "actions": [], "remember": False}
+        with patch.object(gateway, "services", return_value=(self.home, lambda *_: question)):
+            result = await self.send(session_key="second", text="家居，哪盏？")
+            self.assertIn("无法确定", result["reply"])
+        await self.send(session_key="first", message_id="2", text="家居，" + EXAMPLES[2])
+        with patch.object(gateway, "services", return_value=(self.home, lambda *_: question)):
+            result = await self.send(session_key="first", message_id="3", text="家居，哪盏？")
+            self.assertIn("壁灯", result["reply"])
+            result = await self.send(session_key="second", message_id="4", text="家居，哪盏？")
+            self.assertIn("无法确定", result["reply"])
+
+    def voice(self, **kw):
+        fields = dict(PLATFORM="telegram", ACTOR_ID="9", USER_ID="9", CHAT_ID="9",
+                      CHAT_TYPE="dm", MESSAGE_ID="20", KEY="test")
+        fields.update(kw)
+        with patch.object(gateway, "_field", side_effect=lambda key: fields.get(key, "")):
+            return gateway.transcript(platform="telegram",
+                user_message=f'"家居，{EXAMPLES[0]}。"\n[User sent audio: /fake/voice.ogg]')
+
+    async def test_voice_requires_matching_admission_and_one_shot(self):
+        self.cfg = replace(self.cfg, voice=True)
+        with patch.object(gateway, "load", return_value=self.cfg):
+            self.assertIsNone(self.voice())
+            self.assertIsNone(await self.send(text="", session_key="test", message_id="20"))
+            for other in ({"ACTOR_ID": "8"}, {"CHAT_TYPE": "group"}, {"KEY": "other"},
+                          {"CHAT_ID": "8"}, {"MESSAGE_ID": "22"}):
+                self.assertIsNone(self.voice(**other))
+            self.assertFalse(self.home.writes)
+            self.assertEqual(self.voice()["action"], "block")
+            self.assertEqual(len(self.home.writes), 2)
+            again = self.voice()
+            self.assertTrue(again is None or again["action"] == "block")
+            self.assertEqual(len(self.home.writes), 2)
+            self.assertNotIn("voice.ogg", (self.directory / "index.sqlite3").read_bytes().decode(
+                "utf-8", "ignore"))
+
+    async def test_voice_disabled_or_captioned_is_not_a_command(self):
+        await self.send(text="", session_key="test", message_id="20")
+        self.assertIsNone(self.voice())
+        with patch.object(gateway, "load", return_value=replace(self.cfg, voice=True)):
+            await self.send(text="一条说明", session_key="test", message_id="20")
+            self.assertIsNone(self.voice())
+        self.assertFalse(self.home.writes)
+
+    async def test_voice_expiry_and_config_changes(self):
+        cfg = replace(self.cfg, voice=True)
+        with patch.object(gateway, "load", return_value=cfg):
+            await self.send(text="", session_key="test", message_id="20")
+            with patch.object(gateway.time, "monotonic", return_value=10**14):
+                self.assertIsNone(self.voice())
+            await self.send(text="", session_key="test", message_id="20")
+        self.assertEqual(self.voice()["action"], "block")
+        self.assertFalse(self.home.writes)
+
+    async def test_preview_cannot_revive_old_reference(self):
+        await self.send(session_key="test", text="家居，" + EXAMPLES[2])
+        with patch.object(gateway, "load", return_value=replace(self.cfg, dry_run=True)):
+            await self.send(session_key="test", text="家居，" + EXAMPLES[2], message_id="2")
+        follow = {"mode": "context", "op": "on", "ref": "one", "number": None,
+                  "actions": [], "remember": False}
+        with patch.object(gateway, "services", return_value=(self.home, lambda *_: follow)):
+            out = await self.send(session_key="test", message_id="3", text="家居，把它打开")
+            self.assertIn("无法确定", out["reply"])
+            self.assertFalse(self.home.writes)
+
+    async def test_voice_deadline_cancels_worker(self):
+        wait = threading.Event()
+        done = threading.Event()
+
+        def delayed(text, rows):
+            wait.wait(1.0)
+            done.set()
+            return interpret(text, rows)
+
+        with patch.object(gateway, "load", return_value=replace(self.cfg, voice=True)), \
+                patch.object(gateway, "services", return_value=(self.home, delayed)), \
+                patch.object(gateway, "BUDGET", 0.1):
+            await self.send(text="", session_key="test", message_id="20")
+            reply = await asyncio.to_thread(self.voice)
+            wait.set()
+            self.assertIn("超时", reply["message"])
+            self.assertTrue(await asyncio.to_thread(done.wait, 1.0))
+            self.assertFalse(self.home.writes)
+
+    async def test_transcript_rejects_mixed_input_and_child_tasks(self):
+        with patch.object(gateway, "load", return_value=replace(self.cfg, voice=True)):
+            await self.send(text="", session_key="test", message_id="20")
+            note = f'"家居，{EXAMPLES[0]}"\n[User sent audio: /sample.ogg]'
+            for text in (note + "\n\n附带说明", note + "\n\n" + note):
+                self.assertIsNone(gateway.transcript(user_message=text, platform="telegram"))
+            self.assertIsNone(gateway.transcript(user_message=note, platform="telegram",
+                                                 parent_session_id="child"))
+            self.assertFalse(self.home.writes)
+            self.assertEqual(self.voice()["action"], "block")

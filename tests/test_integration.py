@@ -68,7 +68,8 @@ class Integration(unittest.TestCase):
                     guide = json.loads(data["input"])["catalog"]
                     code, = guide
                     assert "阅读灯" in guide[code]["aliases"] and "state" not in guide[code]
-                    response = {"mode": "control", "actions": [{"op": "on", "ids": [code]}],
+                    response = {"mode": "control", "actions": [{"op": "on", "ids": [code],
+                                                               "number": None, "background": []}],
                                 "remember": True}
                     self.answer({"status": "completed", "output": [
                         {"type": "message", "role": "assistant", "content": [

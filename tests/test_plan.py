@@ -2,7 +2,7 @@
 from copy import deepcopy
 from unittest import TestCase
 
-from ha_smart.plan import PlanError, bind, execute
+from ha_smart.plan import PlanError, bind, execute, inspect_lights
 
 
 A, B, C = "light.a", "light.b", "light.c"
@@ -76,6 +76,96 @@ class PlanTests(TestCase):
             ("light", "turn_off", [A, B], {}),
             ("light", "turn_on", [B], {}),
         ])
+
+    def test_explicit_count_uses_distinct_leaves_before_filtering(self):
+        for state in ("off", "on", "unavailable"):
+            self.ha.live[C]["state"] = state
+            with self.subTest(state=state), self.assertRaisesRegex(PlanError, "数量"):
+                self.run_steps(step("on", A), step("off", ALL, number=2))
+        self.assertEqual(self.ha.calls, [])
+        self.ha.live[C]["state"] = "on"
+        self.ha.live[B]["state"] = "on"
+        self.run_steps(step("off", PAIR, A, number=2, background=[C]))
+        self.assertEqual(self.ha.calls, [("light", "turn_off", [B], {})])
+        self.assertEqual(self.ha.live[C]["state"], "on")
+
+    def test_count_and_background_fields_are_closed(self):
+        for number in (True, False, 0, -1, 1.0, "1"):
+            with self.subTest(number=number), self.assertRaises(PlanError):
+                self.run_steps(step("on", A, number=number))
+        for background in (None, C, [None], ["light.missing"], [A], [PAIR], [ALL]):
+            with self.subTest(background=background), self.assertRaises(PlanError):
+                self.run_steps(step("on", A, C, number=2, background=background))
+        with self.assertRaises(PlanError):
+            self.run_steps(step("on", ALL, number=3, background=[A]))
+        self.assertFalse(self.ha.calls)
+        self.run_steps(step("on", C, number=None, background=[PAIR]))
+        self.assertEqual(self.ha.calls[0][2], [C])
+
+    def test_snapshot_for_rejected_write_and_read_only_follow_up(self):
+        self.ha.live[A]["state"] = "unavailable"
+        self.ha.live[B]["state"] = "unknown"
+        plan = bind({"actions": [step("on", ALL)]}, SAMPLE)
+        trace = {}
+        with self.assertRaises(PlanError):
+            execute(plan, self.ha, dry_run=False, trace=trace)
+        self.assertEqual(trace, {A: "unavailable", B: "unknown", C: "off"})
+        reply = self.run_steps(step("query", ALL))
+        self.assertIn("灯甲不可用", reply)
+        self.assertIn("灯乙状态未知", reply)
+        self.assertIn("灯丙已关", reply)
+        self.ha.live[A]["state"] = "on"
+        self.assertEqual(inspect_lights(plan, self.ha), {A: "on", B: "unknown", C: "off"})
+        self.assertEqual(trace[A], "unavailable")
+        self.assertEqual(self.ha.calls, [])
+
+    def test_trace_records_final_states_and_omits_group_ids(self):
+        plan = bind({"actions": [step("on", ALL), step("off", B)]}, SAMPLE)
+        trace = {}
+        execute(plan, self.ha, dry_run=False, trace=trace)
+        self.assertEqual(trace, {A: "on", B: "off", C: "on"})
+
+    def test_inspection_rejects_mixed_domain_stale_and_forged_targets(self):
+        mixed = bind({"actions": [step("query", A, AC)]}, SAMPLE)
+        with self.assertRaises(PlanError):
+            inspect_lights(mixed, self.ha)
+        for issue in ("renamed", "changed", "forged", "missing"):
+            self.ha = ExampleHA()
+            plan = bind({"actions": [step("on", PAIR)]}, SAMPLE)
+            self.ha.live[B]["state"] = "unavailable"
+            if issue == "renamed":
+                self.ha.live[B]["attributes"]["friendly_name"] = "已改名"
+            elif issue == "changed":
+                self.ha.live[PAIR]["attributes"]["entity_id"].append(C)
+            elif issue == "forged":
+                plan[0]["ids"] = [C]
+            else:
+                del self.ha.live[A]
+            with self.subTest(issue=issue), self.assertRaises(PlanError):
+                inspect_lights(plan, self.ha)
+            trace = {}
+            with self.assertRaises(PlanError):
+                execute(plan, self.ha, dry_run=False, trace=trace)
+            self.assertFalse(trace)
+            self.assertFalse(self.ha.calls)
+
+    def test_offline_query_in_a_mixed_plan_still_blocks_all_writes(self):
+        self.ha.live[A]["state"] = "unavailable"
+        with self.assertRaises(PlanError):
+            self.run_steps(step("on", B), step("query", A))
+        self.assertFalse(self.ha.calls)
+
+    def test_large_read_only_counts_do_not_treat_missing_state_as_off(self):
+        d, e = "light.d", "light.e"
+        rows = SAMPLE + [item(d, "灯丁"), item(e, "灯戊")]
+        self.ha.live[d] = dict(state="unknown", attributes={"friendly_name": "灯丁"})
+        self.ha.live[e] = dict(state="unavailable", attributes={"friendly_name": "灯戊"})
+        self.ha.live[A]["state"] = "on"
+        plan = bind({"actions": [step("query", ALL, d, e)]}, rows)
+        reply = execute(plan, self.ha, dry_run=False)
+        for part in ("5 盏灯", "1 盏开", "2 盏关", "1 盏不可用", "1 盏状态未知"):
+            self.assertIn(part, reply)
+        self.assertFalse(self.ha.calls)
 
     def test_read_only_and_simulation(self):
         reply = self.run_steps(step("query", A, AC))
@@ -192,6 +282,9 @@ class PlanTests(TestCase):
         self.ha.states = broken
         with self.assertRaises(PlanError) as error:
             self.run_steps(step("on", PAIR))
+        self.assertNotIn("details only", str(error.exception))
+        with self.assertRaises(PlanError) as error:
+            inspect_lights(bind({"actions": [step("query", PAIR)]}, SAMPLE), self.ha)
         self.assertNotIn("details only", str(error.exception))
         self.assertEqual(self.ha.calls, [])
 

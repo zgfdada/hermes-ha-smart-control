@@ -4,7 +4,7 @@ import io
 import json
 import math
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.request import HTTPRedirectHandler
 
 from ha_smart.model import Model, ModelError
@@ -33,10 +33,12 @@ def reply(text, **changes):
     return io.BytesIO(json.dumps(envelope).encode())
 
 
-def answer(mode="control", actions=None, remember=True):
+def answer(mode="control", actions=None, remember=True, **extra):
     return json.dumps({
         "mode": mode, "remember": remember,
-        "actions": [{"op": "on", "ids": ["e1"]}] if actions is None else actions,
+        "actions": [{"op": "on", "ids": ["e1"], "number": None, "background": []}]
+        if actions is None else actions,
+        **extra,
     })
 
 
@@ -50,14 +52,14 @@ class ModelTests(unittest.TestCase):
 
     def test_one_request_for_all_actions_and_no_dynamic_data(self):
         self.open.return_value = reply(answer(actions=[
-            {"op": "off", "ids": ["e2", "e1"]},
-            {"op": "temperature", "ids": ["e4"], "value": 20.5},
+            {"op": "off", "ids": ["e2", "e1"], "number": 2, "background": []},
+            {"op": "temperature", "ids": ["e4"], "value": 20.5, "number": None, "background": []},
             {"op": "query", "ids": ["e3"]},
         ]))
         result = self.model("把灯关了，空调调至二十度半，再看看灯组", CATALOG)
         self.assertEqual(result["actions"], [
-            {"op": "off", "ids": ["light.fixture_b", "light.fixture_a"]},
-            {"op": "temperature", "ids": ["climate.fixture_c"], "value": 20.5},
+            {"op": "off", "ids": ["light.fixture_b", "light.fixture_a"], "number": 2, "background": []},
+            {"op": "temperature", "ids": ["climate.fixture_c"], "value": 20.5, "number": None, "background": []},
             {"op": "query", "ids": ["light.fixture_set"]},
         ])
         self.open.assert_called_once()
@@ -74,11 +76,12 @@ class ModelTests(unittest.TestCase):
         self.assertIn("书灯", obj["input"])
         group = json.loads(obj["input"])["catalog"]["e3"]
         self.assertEqual(group["members"], ["e1", "e2"])
+        self.assertEqual(group["leaf_count"], 2)
         for secret in ("secret-state", "secret-token", "fixture-secret", "fixture_a"):
             self.assertNotIn(secret, req.data.decode())
 
     def test_normal_modes(self):
-        for mode in ("native", "clarify"):
+        for mode in ("native", "clarify", "members", "explain"):
             self.open.return_value = reply(answer(mode, [], remember=False))
             self.assertEqual(self.model("有意思", CATALOG),
                              {"mode": mode, "actions": [], "remember": False})
@@ -88,7 +91,7 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(result["actions"][0]["ids"], ["climate.fixture_c"])
 
     def test_rejects_bad_actions_and_invalid_json(self):
-        on = {"op": "on", "ids": ["e1"]}
+        on = {"op": "on", "ids": ["e1"], "number": None, "background": []}
         for text in (
             answer("query", [on]), answer("native", [on]), answer("clarify", [on]),
             answer("other", [on]), answer("control", []), answer("control", [on], "true"),
@@ -97,9 +100,9 @@ class ModelTests(unittest.TestCase):
             answer(actions=[dict(on, ids=["e9"])]), answer(actions=[dict(on, ids=["light.fixture_b"])]),
             answer(actions=[dict(on, service="script.turn_on")]), answer(actions=[dict(on, ids=["e4"])]),
             answer(actions=[dict(on, op="query")]), answer(actions=[dict(on, value=1)]),
-            answer(actions=[{"op":"temperature", "ids":["e4"], "value": True}]),
-            answer(actions=[{"op":"temperature", "ids":["e4"], "value": math.inf}]),
-            answer(actions=[{"op":"temperature", "ids":["e4"], "value": math.nan}]),
+            answer(actions=[dict(on, op="temperature", ids=["e4"], value=True)]),
+            answer(actions=[dict(on, op="temperature", ids=["e4"], value=math.inf)]),
+            answer(actions=[dict(on, op="temperature", ids=["e4"], value=math.nan)]),
             answer().replace('"mode":', '"mode":"query","mode":'), "bad output", "[]",
         ):
             with self.subTest(text=text):
@@ -154,7 +157,8 @@ class ModelTests(unittest.TestCase):
         sent = json.loads(json.loads(self.open.call_args.args[0].data)["input"])
         self.assertEqual(list(sent["catalog"]), ["e1"])
         for code in ("e2", "e3"):
-            self.open.return_value = reply(answer(actions=[{"op":"on", "ids":[code]}]))
+            self.open.return_value = reply(answer(actions=[{"op": "on", "ids": [code],
+                                                          "number": None, "background": []}]))
             with self.assertRaises(ModelError):
                 self.model("试灯", rows)
 
@@ -170,3 +174,103 @@ class ModelTests(unittest.TestCase):
             self.open.return_value = reply(answer())
             selected = self.model("试灯", [row])
             self.assertEqual(selected["actions"][0]["ids"], [row["entity_id"]])
+
+    def test_followups_and_simple_replies_never_learn(self):
+        examples = [("ack", {"kind": kind}) for kind in ("hello", "thanks", "noted")]
+        examples.extend(("context", {"ref": ref, "op": op, "number": count}) for ref, op, count in
+                        (("one", "on", None), ("all", "off", 2), ("failed", "query", None)))
+        for mode, fields in examples:
+            with self.subTest(mode=mode, **fields):
+                self.open.return_value = reply(answer(mode, [], remember=False, **fields))
+                self.assertEqual(self.model("测试", CATALOG),
+                                 dict(mode=mode, actions=[], remember=False, **fields))
+
+    def test_non_actions_reject_arbitrary_fields_and_writes(self):
+        payload = dict(ref="all", op="off", number=2)
+        for extra in (dict(payload, ref="other"), dict(payload, op="temperature"),
+                      dict(payload, number=True), dict(payload, number=0), dict(payload, number=2.5),
+                      dict(payload, ids=["e1"]), {"ref": "one", "op": "on"}):
+            self.open.return_value = reply(answer("context", [], False, **extra))
+            with self.assertRaises(ModelError):
+                self.model("测试", CATALOG)
+        for output in (answer("ack", [], False, kind="custom-text"),
+                       answer("ack", [], False, kind="hello", text="任意回复"),
+                       answer("members", [], False, ids=["e1"]), answer("explain", [], False, code="1"),
+                       answer("members"), answer("explain"), answer("ack", kind="thanks"),
+                       answer("context", **payload)):
+            self.open.return_value = reply(output)
+            with self.assertRaises(ModelError):
+                self.model("测试", CATALOG)
+
+    def test_distinct_group_leaves_and_background_binding(self):
+        catalog = CATALOG + [dict(entity_id="light.parent", name="展厅灯",
+                                  members=["light.fixture_a", "light.fixture_set"])]
+        step = dict(op="on", ids=["e1"], number=1, background=["e2"])
+        self.open.return_value = reply(answer(actions=[step]))
+        result = self.model("那边的吊灯亮着，把阅读灯也打开", catalog)
+        self.assertFalse(result["remember"])
+        self.assertEqual(result["actions"], [dict(step, ids=["light.fixture_a"],
+                                                   background=["light.fixture_b"])])
+        guide = json.loads(json.loads(self.open.call_args.args[0].data)["input"])["catalog"]
+        self.assertEqual(guide["e5"]["leaf_count"], 2)
+        self.assertNotIn("light.fixture", str(guide))
+
+    def test_group_cycle_never_reaches_provider(self):
+        catalog = [dict(entity_id="light.a", name="灯组甲", members=["light.b"]),
+                   dict(entity_id="light.b", name="灯组乙", members=["light.a"])]
+        with self.assertRaises(ModelError):
+            self.model("试灯", catalog)
+        self.open.assert_not_called()
+
+    def test_invalid_metadata_does_not_authorize_an_action(self):
+        basic = dict(op="on", ids=["e1"])
+        step = dict(basic, number=None, background=[])
+        for candidate in (basic, dict(basic, number=None), dict(basic, background=[]),
+                          dict(step, number=True), dict(step, number=0), dict(step, number=2.0),
+                          dict(step, background="e1"), dict(step, background=["e2", "e2"]),
+                          dict(step, background=["e99"]), dict(step, background=["light.fixture_a"])):
+            self.open.return_value = reply(answer(actions=[candidate]))
+            with self.subTest(candidate=candidate), self.assertRaises(ModelError):
+                self.model("测试", CATALOG)
+
+    def test_one_more_dial_before_request_bytes_only(self):
+        from ha_smart.model import _ModelHTTPConnection
+
+        conn = _ModelHTTPConnection("fixture.example", timeout=9)
+        sock = Mock()
+        conn._create_connection = Mock(side_effect=[TimeoutError(), sock])
+        conn.request("POST", "/responses", body=b"payload")
+        self.assertEqual(conn._create_connection.call_count, 2)
+        self.assertEqual(sum(call.args[0] == b"payload" for call in sock.sendall.call_args_list), 1)
+
+        conn = _ModelHTTPConnection("fixture.example", timeout=9)
+        conn._create_connection = Mock(side_effect=ConnectionRefusedError())
+        with self.assertRaises(ConnectionRefusedError):
+            conn.request("POST", "/responses", body=b"payload")
+        self.assertEqual(conn._create_connection.call_count, 2)
+
+        conn = _ModelHTTPConnection("fixture.example", timeout=9)
+        sock = Mock()
+        sock.sendall.side_effect = TimeoutError()
+        conn._create_connection = Mock(return_value=sock)
+        with self.assertRaises(TimeoutError):
+            conn.request("POST", "/responses", body=b"payload")
+        conn._create_connection.assert_called_once()
+
+    def test_tls_failure_and_exhausted_dial_budget_do_not_retry(self):
+        from ha_smart.model import _ModelHTTPSConnection
+
+        conn = _ModelHTTPSConnection("fixture.example", timeout=9)
+        conn._create_connection = Mock(return_value=Mock())
+        with patch.object(conn._context, "wrap_socket", side_effect=TimeoutError()):
+            with self.assertRaises(TimeoutError):
+                conn.request("POST", "/responses", body=b"payload")
+        conn._create_connection.assert_called_once()
+        conn.close()
+
+        conn = _ModelHTTPSConnection("fixture.example", timeout=2)
+        conn._create_connection = Mock(side_effect=TimeoutError())
+        with patch("ha_smart.model.time.monotonic", side_effect=[0, 0, 3]):
+            with self.assertRaises(TimeoutError):
+                conn.request("POST", "/responses", body=b"payload")
+        conn._create_connection.assert_called_once()

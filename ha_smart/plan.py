@@ -15,6 +15,8 @@ _SERVICE = {"on": "turn_on", "off": "turn_off", "temperature": "set_temperature"
 _INVALID = "无法核实操作或设备范围，请检查指令和设备目录。"
 _STALE = "设备名称或分组已改变，请刷新目录后重新确认。"
 _TEMP = "请检查设备支持的目标温度、范围和调节步长。"
+_MISSING = {"unavailable": "不可用", "unknown": "状态未知"}
+_LIGHTS = {"on": "已开", "off": "已关", **_MISSING}
 
 
 def _require(ok, message=_INVALID):
@@ -40,12 +42,8 @@ def _check_temperature(value, attrs):
         _require(math.isfinite(units) and abs(units - round(units)) < 1e-7, _TEMP)
 
 
-def _bind_action(action, index):
-    _require(isinstance(action, dict))
-    op, ids = action.get("op"), action.get("ids")
-    _require(isinstance(op, str) and op in _ALLOWED)
-    keys = {"op", "ids", "value"} if op == "temperature" else {"op", "ids"}
-    _require(set(action) == keys and isinstance(ids, list) and ids)
+def _expand(ids, index, domain):
+    """Resolve a selector to distinct leaves without consulting current state."""
     targets, leaves, visiting = {}, [], set()
 
     def expand(eid, domain):
@@ -55,6 +53,7 @@ def _bind_action(action, index):
         if eid in targets:
             return
         row = index[eid]
+        _require(row["entity_id"] == eid)
         members = row.get("members", [])
         _require(isinstance(members, list) and isinstance(row.get("name"), str) and row["name"])
         targets[eid] = deepcopy(row)
@@ -64,14 +63,36 @@ def _bind_action(action, index):
                 expand(child, kind)
             visiting.remove(eid)
         else:
-            if op == "temperature":
-                _check_temperature(action["value"], row)
             leaves.append(eid)
 
     for eid in ids:
-        expand(eid, _ALLOWED[op])
+        expand(eid, domain)
+    return targets, leaves
+
+
+def _bind_action(action, index):
+    _require(isinstance(action, dict))
+    op, ids = action.get("op"), action.get("ids")
+    _require(isinstance(op, str) and op in _ALLOWED)
+    keys = {"op", "ids", "value"} if op == "temperature" else {"op", "ids"}
+    _require(set(action) - {"number", "background"} == keys and isinstance(ids, list) and ids)
+    targets, leaves = _expand(ids, index, _ALLOWED[op])
+    # Older saved intents have no count or background. Validate the full scope
+    # before checking availability or skipping already satisfied targets.
+    number = action.get("number")
+    if number is not None:
+        _require(type(number) is int and number > 0 and number == len(leaves),
+                 "指定数量与匹配的设备数量不一致，请确认目标。本次未执行。")
+    background = action.get("background", [])
+    _require(isinstance(background, list))
+    if background:
+        _, excluded = _expand(background, index, None)
+        _require(set(leaves).isdisjoint(excluded),
+                 "要操作的范围包含仅作说明的设备，请确认目标。本次未执行。")
     result = {"op": op, "ids": leaves, "targets": targets}
     if op == "temperature":
+        for eid in leaves:
+            _check_temperature(action["value"], targets[eid])
         result["value"] = action["value"]
     return result
 
@@ -97,8 +118,8 @@ def _check_live(step, states):
         item = states.get(eid)
         _require(isinstance(item, dict), "有设备未找到，请检查设备目录。")
         state, attrs = item.get("state"), item.get("attributes")
-        _require(isinstance(state, str) and state not in ("", "unknown", "unavailable")
-                 and isinstance(attrs, dict), "有设备离线或状态未知。")
+        _require(isinstance(state, str) and state and isinstance(attrs, dict),
+                 "有设备离线或状态未知。")
         _require((attrs.get("friendly_name") or eid) == row["name"], _STALE)
         # An empty live group cannot be treated as an ordinary leaf target.
         members = attrs.get("entity_id", [])
@@ -106,9 +127,47 @@ def _check_live(step, states):
         _require(isinstance(members, list) and all(isinstance(m, str) for m in members)
                  and set(members) == set(row.get("members", [])), _STALE)
         if not members and eid.startswith("light."):
-            _require(state in ("on", "off"), "灯光状态无法确认。")
-        if not members and step["op"] == "temperature":
+            _require(state in _LIGHTS, "灯光状态无法确认。")
+        if not members and step["op"] == "temperature" and state not in _MISSING:
             _check_temperature(step["value"], attrs)
+
+
+def _validate(plan):
+    _require(isinstance(plan, list) and plan)
+    for step in plan:
+        targets = step["targets"]
+        intent = {k: v for k, v in step.items() if k != "targets"}
+        intent["ids"] = list(targets)
+        _require(step == _bind_action(intent, targets))
+
+
+def _snapshot(plan, ha, *, read_only, trace):
+    """Only expose verified leaves. A mixed plan still fails closed before any write."""
+    ids = list(dict.fromkeys(eid for step in plan for eid in step["targets"]))
+    states = ha.states(ids)
+    for step in plan:
+        _check_live(step, states)
+    if trace is not None:
+        trace.update({eid: states[eid]["state"] for step in plan for eid in step["ids"]
+                      if eid.startswith("light.")})
+    if not read_only:
+        _require(all(states[eid]["state"] not in _MISSING for eid in ids),
+                 "有设备离线或状态未知。")
+    return states
+
+
+def inspect_lights(plan: list[dict], ha) -> dict[str, str]:
+    """Read the exact leaves of a bound lighting plan without replaying its actions."""
+    try:
+        _validate(plan)
+        _require(all(eid.startswith("light.") for step in plan for eid in step["targets"]))
+        trace = {}
+        _snapshot(plan, ha, read_only=True, trace=trace)
+        return trace
+    except PlanError:
+        raise
+    except Exception:
+        raise PlanError("未能核实灯光状态，请检查设备目录和连接。") from None
 
 
 def _pending(step, states):
@@ -127,16 +186,21 @@ def _describe(step, states):
     lights = [eid for eid in ids if eid.startswith("light.")]
     parts = []
     if len(lights) > 4:
-        count = sum(states[eid]["state"] == "on" for eid in lights)
-        parts.append(f"{len(lights)} 盏灯中 {count} 盏开，{len(lights) - count} 盏关")
+        counts = {key: 0 for key in _LIGHTS}
+        for eid in lights:
+            counts[states[eid]["state"]] += 1
+        parts.append(f"{len(lights)} 盏灯中 {counts['on']} 盏开，{counts['off']} 盏关")
+        parts.extend(f"{counts[key]} 盏{word}" for key, word in _MISSING.items() if counts[key])
     else:
         for eid in lights:
-            status = "开" if states[eid]["state"] == "on" else "关"
-            parts.append(f"{targets[eid]['name']}已{status}")
+            parts.append(targets[eid]["name"] + _LIGHTS[states[eid]["state"]])
     modes = {"cool": "制冷", "heat": "制热", "auto": "自动", "fan_only": "送风",
              "off": "已关闭", "dry": "除湿", "heat_cool": "冷暖自动"}
     for eid in ids:
         if eid.startswith("climate."):
+            if states[eid]["state"] in _MISSING:
+                parts.append(targets[eid]["name"] + _MISSING[states[eid]["state"]])
+                continue
             attrs = states[eid]["attributes"]
             text = targets[eid]["name"] + modes.get(states[eid]["state"], "模式未知")
             for key, label in (("current_temperature", "当前"), ("temperature", "设定")):
@@ -159,29 +223,20 @@ def _summary(step, dry_run):
     return target + ("将" if dry_run else "已") + action
 
 
-def execute(plan: list[dict], ha, *, dry_run: bool, sleep=time.sleep) -> str:
+def execute(plan: list[dict], ha, *, dry_run: bool, sleep=time.sleep, trace=None) -> str:
     """Execute a fresh bind() result. Retry reads only, never service calls."""
     issued = False
     try:
-        _require(type(dry_run) is bool and isinstance(plan, list) and plan)
-        # Revalidate the operation and leaves before issuing any HA call.
-        for step in plan:
-            targets = step["targets"]
-            intent = {k: v for k, v in step.items() if k != "targets"}
-            intent["ids"] = list(targets)
-            _require(step == _bind_action(intent, targets))
-        all_ids = list(dict.fromkeys(eid for step in plan for eid in step["targets"]))
-        states = ha.states(all_ids)
-        for step in plan:
-            _check_live(step, states)
+        _require(type(dry_run) is bool)
+        _validate(plan)
+        read_only = all(step["op"] == "query" for step in plan)
+        states = _snapshot(plan, ha, read_only=read_only, trace=trace)
 
         replies = []
         for pos, step in enumerate(plan):
             # A previous action may have changed the state, even in the same room.
-            ids = list(step["targets"])
             if pos and not dry_run:
-                states = ha.states(ids)
-                _check_live(step, states)
+                states = _snapshot([step], ha, read_only=read_only, trace=trace)
             op = step["op"]
             if op == "query":
                 replies.append(_describe(step, states))
@@ -195,8 +250,7 @@ def execute(plan: list[dict], ha, *, dry_run: bool, sleep=time.sleep) -> str:
                 for wait in (0, 0.2, 0.5, 1.0):
                     if wait:
                         sleep(wait)
-                    states = ha.states(ids)
-                    _check_live(step, states)
+                    states = _snapshot([step], ha, read_only=False, trace=trace)
                     if not _pending(step, states):
                         break
                 else:

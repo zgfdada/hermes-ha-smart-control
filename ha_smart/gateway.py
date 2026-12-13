@@ -1,10 +1,15 @@
 """Run after gateway admission, before the ordinary Hermes model turn."""
 import asyncio
 import logging
+import re
 import threading
+import time
+from concurrent.futures import Future
 from contextlib import suppress
+from contextvars import copy_context
 
 from .config import Config, load, root, secrets
+from .dialog import Dialog
 from .engine import run
 from .ha import HomeAssistant
 from .model import Model
@@ -13,6 +18,10 @@ from .store import Store, digest
 
 BUDGET = 20.0
 _gate = threading.Lock()
+_dialog = Dialog()
+_pending = {}
+_pending_lock = threading.Lock()
+_audio = re.compile(r'"([^"\r\n]+)"\r?\n\[User sent audio: [^\]\r\n]+\]')
 log = logging.getLogger(__name__)
 
 
@@ -29,7 +38,7 @@ def _handled(reply):
     return {"action": "handled", "reply": reply}
 
 
-def _process(directory, cfg, text, owner, request_id, cancel):
+def _process(directory, cfg, text, owner, request_id, cancel, session_key):
     if not _gate.acquire(blocking=False):
         return _handled("正在处理其他家居请求，本次未执行。")
     try:
@@ -39,8 +48,11 @@ def _process(directory, cfg, text, owner, request_id, cancel):
                     raise PlanError("配置发生变化，请重新确认。")
 
             ha, infer = services(directory, cfg)
+            # One slot per conversation. Authorization changes invalidate that slot in run().
+            session = digest([str(directory), session_key]) if session_key else ""
             result = run(Store(directory / "index.sqlite3"), cfg, ha, infer, text, owner,
-                         request_id=request_id, cancel=cancel, check_config=check_config)
+                         request_id=request_id, cancel=cancel, check_config=check_config,
+                         dialog=_dialog, session_key=session)
             if result.native and not cfg.prefix:
                 return None
             log.info("HA Smart Control hit=%s learned=%s preview=%s",
@@ -61,8 +73,72 @@ def _observe(task):
         task.result()
 
 
-async def consume(*, platform="", source=None, text="", message_id=None, **kwargs):
-    if not isinstance(text, str) or not text.strip() or text.lstrip().startswith("/"):
+def _ticket(directory, session_key, platform, sender, chat, thread, message_id):
+    return digest([str(directory), session_key, platform, sender, chat, str(thread or ""),
+                   str(message_id)])
+
+
+def _field(key):
+    # Bound to this turn only. Never fall back to process-wide environment values.
+    from gateway.session_context import bound_session_env
+    return bound_session_env("HERMES_SESSION_" + key)
+
+
+def transcript(*, user_message="", platform="", parent_session_id="", **kwargs):
+    """Only accept a single transcript from the previously admitted, text-free DM."""
+    if parent_session_id or not isinstance(user_message, str):
+        return None
+    match = _audio.fullmatch(user_message.strip())
+    if not match:
+        return None
+    directory = root()
+    session_key, mid = _field("KEY"), _field("MESSAGE_ID")
+    sender, chat = _field("ACTOR_ID"), _field("CHAT_ID")
+    if (not all((session_key, mid, sender, chat)) or _field("PLATFORM") != platform
+            or _field("CHAT_TYPE") != "dm" or _field("USER_ID") != sender):
+        return None
+    ticket = _ticket(directory, session_key, platform, sender, chat, _field("THREAD_ID"), mid)
+    with _pending_lock:
+        pending = _pending.pop(ticket, None)
+    if not pending or time.monotonic() >= pending[0]:
+        return None
+    _, owner, admitted = pending
+    query = match[1].strip()
+    if query.startswith("/") or not query.startswith(admitted.prefix):
+        return None
+    query = query[len(admitted.prefix):].lstrip(" ，,：:").rstrip("。！! ")
+    if not query:
+        return {"action": "block", "message": "请补充要查询或控制的设备。"}
+    try:
+        cfg = load(directory)
+    except Exception:
+        cfg = None
+    if cfg != admitted or not cfg.voice or f"{platform}:{sender}" not in cfg.senders:
+        return {"action": "block", "message": "配置已变化，请重新确认。"}
+    cancel = threading.Event()
+    # A slow synchronous adapter may finish after the hook. Its answer cannot be
+    # delivered twice and the cancellation check still guards subsequent writes.
+    completed = Future()
+
+    def worker():
+        try:
+            completed.set_result(_process(directory, cfg, query, owner, mid, cancel, session_key))
+        except Exception:
+            completed.set_result(_handled("未能核实结果，请先检查设备状态。"))
+
+    threading.Thread(target=copy_context().run, args=(worker,), daemon=True).start()
+    try:
+        result = completed.result(timeout=BUDGET)
+    except TimeoutError:
+        cancel.set()
+        return {"action": "block", "message": "请求超时，请先核对设备状态，勿重复下发。"}
+    if result:
+        return {"action": "block", "message": result["reply"]}
+    return None
+
+
+async def consume(*, platform="", source=None, text="", message_id=None, session_key="", **kwargs):
+    if not isinstance(text, str) or text.lstrip().startswith("/"):
         return None
     directory = root()
     try:
@@ -72,24 +148,37 @@ async def consume(*, platform="", source=None, text="", message_id=None, **kwarg
     except Exception:
         return _handled("家居插件配置无效，请检查 config.toml。")
     query = text.strip()
-    if cfg.prefix and not query.startswith(cfg.prefix):
+    if query and cfg.prefix and not query.startswith(cfg.prefix):
         return None
     source = source if isinstance(source, dict) else {}
     sender = str(source.get("user_id") or "")
     chat = str(source.get("chat_id") or "")
     if (not sender or not chat or source.get("chat_type") != "dm"
             or f"{platform}:{sender}" not in cfg.senders):
-        if cfg.prefix:
+        if query and cfg.prefix:
             return _handled("该家居入口仅供已授权用户私聊使用。")
+        return None
+    owner = digest([platform, sender, chat, source.get("thread_id")])
+    if not query:
+        if cfg.voice and session_key and message_id:
+            ticket = _ticket(directory, session_key, platform, sender, chat,
+                             source.get("thread_id"), message_id)
+            now = time.monotonic()
+            with _pending_lock:
+                for key in list(_pending):
+                    if _pending[key][0] <= now:
+                        del _pending[key]
+                if len(_pending) >= 256:
+                    del _pending[next(iter(_pending))]
+                _pending[ticket] = (now + 120, owner, cfg)
         return None
     if cfg.prefix:
         query = query[len(cfg.prefix):].lstrip(" ，,：:")
     if not query:
         return _handled("请补充要查询或控制的设备。")
-    owner = digest([platform, sender, chat, source.get("thread_id")])
     cancel = threading.Event()
     work = asyncio.create_task(asyncio.to_thread(
-        _process, directory, cfg, query, owner, str(message_id or ""), cancel))
+        _process, directory, cfg, query, owner, str(message_id or ""), cancel, session_key))
     try:
         return await asyncio.wait_for(asyncio.shield(work), BUDGET)
     except (TimeoutError, asyncio.CancelledError):

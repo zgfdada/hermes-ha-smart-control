@@ -32,6 +32,7 @@ class Config:
     base_url: str = "https://api.openai.com/v1"
     model: str = ""
     refresh_hours: int = 24
+    voice: bool = False
 
 
 def load(directory):
@@ -45,7 +46,7 @@ def load(directory):
             raise ValueError("请使用明确的列表")
         data[key] = tuple(values)
     cfg = Config(**data)
-    if type(cfg.dry_run) is not bool or type(cfg.learn) is not bool:
+    if any(type(s) is not bool for s in (cfg.dry_run, cfg.learn, cfg.voice)):
         raise ValueError("开关必须使用布尔值")
     if type(cfg.refresh_hours) is not int or cfg.refresh_hours < 1:
         raise ValueError("目录刷新间隔须为正整数")

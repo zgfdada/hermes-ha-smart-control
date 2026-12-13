@@ -3,6 +3,7 @@ import logging
 import time
 from dataclasses import dataclass
 
+from .dialog import Snapshot, follow_up
 from .plan import PlanError, bind, execute
 from .store import digest, learnable
 
@@ -50,7 +51,8 @@ def ready(db, cfg, home):
     return db.catalog(scope(cfg))
 
 
-def run(db, cfg, home, infer, text, owner, *, request_id="", cancel=None, check_config=None):
+def run(db, cfg, home, infer, text, owner, *, request_id="", cancel=None, check_config=None,
+        dialog=None, session_key=""):
     """Call only for an authorized principal. The CLI forces preview for every invocation."""
     def check():
         if cancel is not None and cancel.is_set():
@@ -63,47 +65,99 @@ def run(db, cfg, home, infer, text, owner, *, request_id="", cancel=None, check_
         return Result("重复消息已忽略，请核对上次结果。")
     revision, rows = ready(db, cfg, home)
     check()
+    thread = (owner, session_key)
+    auth = digest([revision, cfg.senders, cfg.prefix, cfg.dry_run, cfg.learn])
+    if not session_key:
+        dialog = None
+    previous = dialog.take(thread, auth) if dialog is not None else None
+    issued = False
+    verified = True
+
+    def unchanged():
+        check()
+        if db.metadata()[1] != revision:
+            raise PlanError("配置发生变化，请重新确认。")
+        if check_config is not None:
+            check_config()
+        check()
+
+    class CheckedHome:
+        def states(self, ids):
+            nonlocal verified
+            check()
+            states = home.states(ids)
+            if any(row.get("state") in ("unknown", "unavailable") for row in states.values()):
+                verified = False
+            check()
+            return states
+
+        def service(self, domain, service, ids, data):
+            nonlocal issued
+            if cfg.dry_run:
+                raise PlanError("当前为预演模式。")
+            unchanged()
+            issued = True
+            home.service(domain, service, ids, data)
+
+    checked = CheckedHome()
     cached = db.lookup(owner, text, revision) if cfg.learn else None
     hit = cached is not None
+    remember = False
     if not hit:
         answer = infer(text, rows)
         check()
         mode = answer["mode"]
-        if mode == "native" and not answer.get("actions"):
+        if mode not in ("control", "query") and answer.get("actions"):
+            raise PlanError("无法核实操作。")
+        if mode == "native":
             return Result("请描述要查询或控制的家居设备。", native=True)
         if mode == "clarify":
             return Result("请说明具体房间、设备和操作，本次未执行。")
-        if mode not in ("control", "query"):
+        if mode == "ack":
+            replies = {"hello": "你好！", "thanks": "不客气。", "noted": "明白了。"}
+            if answer.get("kind") not in replies:
+                raise PlanError("无法核实回复类型。")
+            if dialog is not None:
+                dialog.put(thread, previous)
+            return Result(replies[answer["kind"]])
+        if mode in ("members", "explain", "context"):
+            unchanged()
+            intent, retained = follow_up(previous, answer, rows, checked)
+            if isinstance(intent, str):
+                unchanged()
+                dialog.put(thread, retained)
+                return Result(intent)
+        elif mode in ("control", "query"):
+            intent = {"actions": answer["actions"]}
+            if mode == "query" and any(step.get("op") != "query" for step in intent["actions"]):
+                raise PlanError("查询不能控制设备。")
+            remember = answer.get("remember") is True
+        else:
             raise PlanError("无法核实操作。")
-        intent = {"actions": answer["actions"]}
-        if mode == "query" and any(step.get("op") != "query" for step in intent["actions"]):
-            raise PlanError("查询不能控制设备。")
-        remember = answer.get("remember") is True
     else:
         intent = cached
-        remember = False
     plan = bind(intent, rows)
+    trace = {}
 
-    class CheckedHome:
-        def states(self, ids):
-            check()
-            return home.states(ids)
+    def capture(outcome):
+        if dialog is not None and not (cancel and cancel.is_set()):
+            dialog.put(thread, Snapshot.capture(auth, intent, plan, trace, outcome))
 
-        def service(self, domain, service, ids, data):
-            check()
-            if cfg.dry_run or db.metadata()[1] != revision:
-                raise PlanError("配置发生变化，请重新确认。")
-            if check_config is not None:
-                check_config()
-            check()
-            home.service(domain, service, ids, data)
-
-    reply = execute(plan, CheckedHome(), dry_run=cfg.dry_run)
+    try:
+        reply = execute(plan, checked, dry_run=cfg.dry_run, trace=trace)
+    except PlanError:
+        capture("unconfirmed" if issued else "blocked")
+        raise
+    capture("preview" if cfg.dry_run else "confirmed")
     stored = False
-    if (cfg.learn and not cfg.dry_run and remember and learnable(text)
+    if (cfg.learn and not cfg.dry_run and remember and verified and learnable(text)
+            and not any(step.get("background") for step in intent["actions"])
             and not (cancel and cancel.is_set())):
         try:
-            stored = db.remember(owner, text, revision, intent)
+            # Keep the canonical v0.1 shape. Scope annotations are per-utterance only.
+            canonical = {"actions": [{k: v for k, v in step.items() if k in ("op", "ids", "value")}
+                                      for step in intent["actions"]]}
+            stored = db.remember(owner, text, revision, canonical)
         except Exception:
             # A cache write failure is never a reason to run the operation again.
             log.warning("Command verified but learning failed")
