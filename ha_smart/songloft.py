@@ -113,6 +113,7 @@ def _library(api, title, artist):
     for kind in ("local", "remote") if title else ("local",):
         song = _pick((s for s in rows if s.get("type") == kind and _managed(s)), title, artist)
         if song:
+            _require(sum(row.get("id") == song["id"] for row in rows) == 1)
             return song, dict(song_id=song["id"], playlist_id=pid,
                               start_index=rows.index(song), play_mode="singlePlay")
     return None, None
@@ -225,21 +226,28 @@ _FAILURES = (_Unavailable, OSError, http.client.HTTPException, ValueError, TypeE
              KeyError, AttributeError, IndexError, OverflowError)
 
 
-def _online(api, title, artist, settings, check, resolve):
+def _platforms(api):
     platforms = {p["id"] for p in api("starlight/api/music/platforms")}
     sources = [s for s in api("starlight/api/music/sources") if s.get("enabled") is True]
-    if not sources:
+    return [code for code in ("kw", "mg", "tx", "kg", "wy")
+            if code in platforms and any(not s.get("supportedPlatforms") or
+                                         code in s["supportedPlatforms"] for s in sources)]
+
+
+def _search(api, keyword, code):
+    return api("starlight/api/music/search",
+               dict(keyword=keyword, source_id=code, page=1, page_size=10, quality="flac"))["list"]
+
+
+def _online(api, title, artist, settings, check, resolve):
+    platforms = _platforms(api)
+    if not platforms:
         return None, None, "Starlight 没有启用播放源，本次未播放。"
     failed = False
     found = False
-    for code in ("kw", "mg", "tx", "kg", "wy"):
-        if code not in platforms or not any(not s.get("supportedPlatforms") or
-                                            code in s["supportedPlatforms"] for s in sources):
-            continue
+    for code in platforms:
         try:
-            rows = api("starlight/api/music/search",
-                       dict(keyword=title, source_id=code, page=1, page_size=10, quality="flac"))["list"]
-            match = _pick(rows, title, artist)
+            match = _pick(_search(api, title, code), title, artist)
             if match:
                 _require(match["source_data"]["platform"] == code)
                 if not resolve:
@@ -326,6 +334,19 @@ class _API:
             conn.close()
 
 
+def _dispatch(api, settings, payload):
+    target = _target(api, settings)
+    direct = "url" in payload
+    endpoint = "miot/mina/play-url" if direct else "miot/player/play"
+    result = api(endpoint, dict(target, **payload), write=True)
+    if direct:
+        _require(isinstance(result, dict) and result.get("message") == "playing url")
+    else:
+        song_id = result["current_song"]["id"]
+        _require(type(song_id) is int and song_id == payload["song_id"])
+    return direct
+
+
 def run_song(settings, intent, *, dry_run, check, on_submit=None, on_play=None):
     """Handle a validated music intent. No HA or model credentials are used here."""
     if not settings.enabled:
@@ -364,20 +385,10 @@ def run_song(settings, intent, *, dry_run, check, on_submit=None, on_play=None):
             if not settings.media_hosts:
                 return f"找到{label}，请先配置可信音频域名，本次未播放。"
             payload = dict(url=link)
-            endpoint = "miot/mina/play-url"
-        else:
-            endpoint = "miot/player/play"
         failure = "无法确认指定音箱在线、受管且未编组，本次未播放。"
-        target = _target(api, settings)
-        result = api(endpoint, dict(target, **payload), write=True)
-        if endpoint == "miot/player/play":
-            song_id = result["current_song"]["id"]
-            _require(type(song_id) is int and song_id == payload["song_id"])
-        else:
-            _require(isinstance(result, dict) and result.get("message") == "playing url")
+        direct = _dispatch(api, settings, payload)
         if on_play:
-            on_play(dict(direct=endpoint == "miot/mina/play-url", song_id=payload.get("song_id"),
-                         artist=artist if not title else ""))
+            on_play(dict(direct=direct, song_id=payload.get("song_id"), artist=artist if not title else ""))
         return f"已提交播放{label}。"
     except PlanError:
         raise
@@ -532,7 +543,7 @@ def _seek(api, target, queue, action, value):
 
 
 def control_speaker(settings, action, value, *, dry_run, check, playback=None, on_play=None,
-                    on_submit=None):
+                    on_submit=None, on_resume=None):
     """Control only the configured speaker. An uncertain submission is never replayed."""
     if not settings.enabled:
         return "未启用 Songloft 点歌。"
@@ -583,7 +594,10 @@ def control_speaker(settings, action, value, *, dry_run, check, playback=None, o
         if not queue and action not in ("pause", "resume", "stop"):
             return "没有可核实的播放队列，直链歌曲不支持这项操作。"
         if action in _TRANSPORT:
-            return _transport(api, target, queue, action, playback, on_play)
+            accepted = _transport(api, target, queue, action, playback, on_play)
+            if action == "resume" and on_resume:
+                on_resume()
+            return accepted
         if action in _MODES:
             if playback.get("artist") and action not in ("repeat_one", "single"):
                 return "按歌手点歌时不切换到全库播放模式。"

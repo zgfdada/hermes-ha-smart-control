@@ -171,7 +171,8 @@ def _resolve(live, action, recent):
     return pool
 
 
-def control(cfg, home, text, request, *, prior, recent, voice, check, playback, save):
+def control(cfg, home, text, request, *, prior, recent, voice, check, playback, save,
+            smart=None, queue_owner="", port_factory=None):
     names = directory(cfg)
     if not valid(request, [n for group in names.values() for n in group]):
         raise PlanError("无法核实播放器或操作，本次未执行。")
@@ -187,6 +188,14 @@ def control(cfg, home, text, request, *, prior, recent, voice, check, playback, 
         choices = [k for k in choices if target in names[k] and k in mentioned]
     elif mentioned:
         choices = list(mentioned)
+    queued = (smart and smart.owns(queue_owner) and not (prior or mentioned or target)
+              and action in ("next", "previous", "pause", "stop")
+              and SPEAKER in choices and (recent in (None, SPEAKER) or action in ("next", "previous")))
+    if queued:
+        choices = [SPEAKER]
+        if not cfg.dry_run and action in ("pause", "stop"):
+            check()
+            smart.interrupt(action)
     choosing = bool(prior and prior.choices)
     name_only = False
     if choosing:
@@ -219,7 +228,7 @@ def control(cfg, home, text, request, *, prior, recent, voice, check, playback, 
         except HomeAssistantError:
             raise PlanError("无法核实播放器状态，请明确设备后重试。") from None
         live[key] = state
-    if not (prior or mentioned):
+    if not (prior or mentioned or queued):
         choices = _resolve(live, action, recent)
     if not choices:
         return "没有找到符合当前播放状态的设备，请说明要控制哪一台。", None
@@ -246,8 +255,16 @@ def control(cfg, home, text, request, *, prior, recent, voice, check, playback, 
     if key != SPEAKER and action == "pause" and live[key]["state"] == "paused":
         return f"{label}已暂停。", anchor
     if key == SPEAKER and action not in ("mute", "unmute"):
+        if smart and not cfg.dry_run:
+            check()
+            if action in ("next", "previous") and smart.current:
+                result = smart.move(queue_owner, action, port_factory(cfg.songloft, check, on_play=save))
+                if result is not None:
+                    return result, anchor
+            smart.interrupt(action)
+        callbacks = {"on_resume": lambda: smart.resumed(queue_owner)} if smart and action == "resume" else {}
         result = control_speaker(cfg.songloft, action, value, dry_run=cfg.dry_run, check=check,
-                                 playback=playback, on_play=save)
+                                 playback=playback, on_play=save, **callbacks)
     else:
         if key == SPEAKER and not linked:
             return "静音需要先关联同一台音箱的 HA 实体。", None

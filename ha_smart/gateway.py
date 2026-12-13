@@ -18,11 +18,14 @@ from .media import PlayerSessions, directory as player_directory
 from .model import Model
 from .plan import PlanError
 from .store import Store, digest
+from .queue_store import QueueStore
+from .smart_queue import SmartQueue
 
 _gate = threading.Lock()
 _dialog = Dialog()
 _history = History()
 _players = PlayerSessions()
+_queues = {}
 _pending = {}
 _pending_lock = threading.Lock()
 _audio = re.compile(r'"([^"\r\n]+)"\r?\n\[User sent audio: [^\]\r\n]+\]')
@@ -68,10 +71,12 @@ def _process(directory, cfg, text, owner, request_id, cancel, session_key, voice
             ha, infer = services(directory, cfg)
             # One slot per conversation. Authorization changes invalidate that slot in run().
             session = digest([str(directory), session_key]) if session_key else ""
+            if cfg.songloft.enabled and cfg.media.enabled and not cfg.dry_run and directory not in _queues:
+                _queues[directory] = SmartQueue(QueueStore(directory / "music-queue.sqlite3"), _gate)
             result = run(Store(directory / "index.sqlite3"), cfg, ha, infer, text, owner,
                          request_id=request_id, cancel=cancel, check_config=check_config,
                          dialog=_dialog, session_key=session, history=_history, players=_players,
-                         voice=voice)
+                         voice=voice, smart=_queues.get(directory))
             if result.native and not cfg.prefix:
                 return None
             log.info("HA Smart Control hit=%s learned=%s preview=%s",

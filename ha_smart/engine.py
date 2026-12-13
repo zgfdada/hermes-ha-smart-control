@@ -7,6 +7,8 @@ from .dialog import Snapshot, follow_up
 from . import media
 from .plan import PlanError, bind, execute
 from .songloft import SongHint, music_request, run_song
+from .songloft_queue import QueuePort
+from .smart_queue import direction
 from .store import digest, learnable
 
 log = logging.getLogger(__name__)
@@ -54,7 +56,7 @@ def ready(db, cfg, home):
 
 
 def run(db, cfg, home, infer, text, owner, *, request_id="", cancel=None, check_config=None,
-        dialog=None, session_key="", history=None, players=None, voice=False):
+        dialog=None, session_key="", history=None, players=None, voice=False, smart=None):
     """Call only for an authorized principal. The CLI forces preview for every invocation."""
     def check():
         if cancel is not None and cancel.is_set():
@@ -69,6 +71,7 @@ def run(db, cfg, home, infer, text, owner, *, request_id="", cancel=None, check_
     check()
     thread = (owner, session_key)
     auth = digest([revision, asdict(cfg)])
+    queue_owner = digest([thread, auth])
     if not session_key:
         dialog = None
         history = None
@@ -124,15 +127,22 @@ def run(db, cfg, home, infer, text, owner, *, request_id="", cancel=None, check_
     hit = cached is not None and not cfg.context
     remember = False
     if not hit:
-        answer = dict(infer(text, rows, history=turns, learned=cached)
-                      if turns is not None else infer(text, rows))
+        move = direction(text) if smart and smart.owns(queue_owner) else None
+        if move:
+            answer = dict(mode="music_control", action=move, value=None, target="", actions=[], remember=False)
+            if turns is not None:
+                answer["reference_turn"] = 0
+        else:
+            seed = smart.seed(queue_owner) if smart and turns is not None else None
+            answer = dict(infer(text, rows, history=turns, learned=cached, **({"now_playing": seed} if seed else {}))
+                          if turns is not None else infer(text, rows))
         check()
         mode = answer["mode"]
         ref = answer.pop("reference_turn", None)
         if turns is not None:
             if (type(ref) is not int or not 0 <= ref <= len(turns)
                     or (ref and mode not in ("context", "members", "explain", "music", "music_clarify",
-                                             "music_control"))
+                                             "music_control", "music_queue"))
                     or (not ref and mode in ("context", "members", "explain"))):
                 raise PlanError("无法核实引用的对话，请重新说明。")
             if ref:
@@ -143,6 +153,20 @@ def run(db, cfg, home, infer, text, owner, *, request_id="", cancel=None, check_
             raise PlanError("无法核实操作。")
         if mode == "native":
             return Result("请描述要查询或控制的家居设备。", native=True)
+        if mode == "music_queue":
+            if not cfg.songloft.enabled or not cfg.media.enabled:
+                return finish(Result("智能队列需要同时启用 Songloft 和媒体控制。"))
+            if cfg.dry_run:
+                return finish(Result("预演匹配到智能队列，未创建队列或投放。"))
+            if not smart or not session_key:
+                return finish(Result("当前入口没有可验证的队列会话。"))
+            if ref and not isinstance(previous, (media.PlayerRef, SongHint)) and not smart.owns(queue_owner):
+                return finish(Result("请说明想听的歌曲或歌手。"))
+            unchanged()
+            port = QueuePort(cfg.songloft, unchanged, on_play=save_song)
+            reply = smart.start(queue_owner, answer, port, QueuePort(cfg.songloft, unchanged, on_play=save_song))
+            anchor = media.PlayerRef(media.SPEAKER, "play") if smart.owns(queue_owner) else None
+            return finish(Result(reply), anchor)
         if mode == "music_control":
             if ref and not isinstance(previous, media.PlayerRef):
                 raise PlanError("请明确要控制的播放器，本次未执行。")
@@ -157,7 +181,8 @@ def run(db, cfg, home, infer, text, owner, *, request_id="", cancel=None, check_
                 history.discard_anchors(thread, auth, media.PlayerChoice)
             reply, anchor = media.control(cfg, home, text, answer, prior=previous if ref else None,
                                           recent=recent, voice=voice, check=unchanged,
-                                          playback=playback, save=save_song)
+                                          playback=playback, save=save_song, smart=smart,
+                                          queue_owner=queue_owner, port_factory=QueuePort)
             return finish(Result(reply), anchor)
         if mode in ("music", "music_clarify"):
             if not cfg.songloft.enabled or (ref and not isinstance(previous, SongHint)):
@@ -170,6 +195,8 @@ def run(db, cfg, home, infer, text, owner, *, request_id="", cancel=None, check_
             def submitted():
                 # A completed or uncertain write must not become a pending song request.
                 nonlocal hint
+                if smart:
+                    smart.interrupt("play")
                 hint = None
                 save_song(None)
                 if history is not None:

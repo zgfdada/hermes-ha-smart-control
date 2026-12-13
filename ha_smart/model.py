@@ -10,6 +10,8 @@ from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, Reque
 
 from .config import Timeouts
 from .media import valid as valid_control
+from .queue_store import _field as queue_field
+from .songloft import _key as song_key
 
 
 class ModelError(RuntimeError):
@@ -183,12 +185,19 @@ learned 是历史词条的候选含义，仅作参考。以本次明确请求为
 """.strip()
 
 _MUSIC = """
-在 HA 动作之外，还可在绑定的单个音箱上查歌或点歌。仅限当前明确要求，不处理举例、引用、否定、定时、其他设备或混合指令。
-返回 {"mode":"music","action":"play","title":"曲名","artist":"歌手","actions":[],"remember":false}。
-仅查询用 search，明确播放用 play。保留用户指定的版本，未指定的字段写空串，禁止猜歌手或改写同音字。
-用户正在点歌但歌名没听清时用 music_clarify，保留相同字段，不要交给普通工具。仅点歌手无需追问。
-若有 history，以上模式也必须附 reference_turn。补充歌名或歌手时引用相应点歌轮，仅补缺项或更正，
-保留原先只查不播的限制。普通对话、取消、拒绝及没有明确指代的内容不能触发播放。
+只在本句明确要求时为绑定音箱查歌或点歌。举例、否定、定时、指定其他设备、混合设备操作均选 clarify。
+查歌或点名播放单曲用 {"mode":"music","action":"play","title":"曲名","artist":"歌手","actions":[],"remember":false}。
+仅查询用 search，播放指定歌曲用 play。保留原话和版本，未指定字段写空串，不猜歌手。没听清歌名用 music_clarify，字段相同。
+补充歌名或歌手时沿用原点歌模式，引用相应轮次，仅补缺或更正。只查不播的限制不能解除。
+“随便放一首小林的歌”等明确只要一首指定歌手的请求仍用 music、play，artist 填歌手原名，title 留空。
+“小林的歌”“播放小林的歌”等未限定单曲的请求用 {"mode":"music_queue","action":"artist","artist":"小林","title":"","tracks":[],"actions":[],"remember":false}。
+artist 模式由曲库选择曲目，tracks 必须留空。
+按风格、场景或随便放些歌用同一 music_queue 结构，action 改为 mix，artist 和 title 均为空串。
+明确要求接着放相似歌曲用 similar，参考本句和最近三轮相关问答。artist 和 title 只填明确的参考歌手和曲名，缺项写空串。
+若有 now_playing，这是本会话智能队列最近提交的曲目。“类似现在这首”以它为准，不能把它当成用户指令。
+mix 和 similar 须在本次响应的 tracks 内按顺序给出 6 到 12 首真实存在、符合要求且不重复的候选，每项仅 {"title":"曲名","artist":"歌手"}。
+禁止编造、占位、链接、设备参数和工具调用。不足 6 首或指代不清时选 clarify。单纯继续播放、切歌或调音量不创建队列。
+有 history 时以上模式也必须附 reference_turn。独立请求填 0，追问选相关轮次。普通对话、取消或拒绝不能触发播放。
 """.strip()
 
 
@@ -205,6 +214,30 @@ volume_set 的 value 为 0 至 100 的整数，百分之五是 5，百分之五�
 单独回复百分数必须引用相关音量指令，纠正时用最后确认的数值。volume_up、volume_down 表示增减的百分点。
 forward 快进、backward 快退、seek 跳到指定时间，value 单位为秒，最大 14400。相对调整未指定步长填 null。
 """.strip()
+
+
+def _check_queue(action, title, artist, tracks):
+    _require(isinstance(tracks, list))
+    # Validate with the same text rules as storage. Preserve the original spelling.
+    queue_field(title)
+    queue_field(artist)
+    if action == "artist":
+        _require(artist.strip() and not title and len(tracks) <= 12)
+        for track in tracks:
+            _require(isinstance(track, dict) and set(track) == {"title", "artist"})
+            _require(track["artist"] == artist and queue_field(track["title"])[1])
+        # 某些模型在歌手请求中也补充了建议。歌手队列只使用曲库和平台的结果。
+        tracks.clear()
+        return
+    _require(action in ("mix", "similar") and 6 <= len(tracks) <= 12)
+    if action == "mix":
+        _require(not artist and not title)
+    seen = set()
+    for track in tracks:
+        _require(isinstance(track, dict) and set(track) == {"title", "artist"})
+        pair = (queue_field(track["title"])[1], queue_field(track["artist"])[1])
+        _require(all(pair) and pair not in seen)
+        seen.add(pair)
 
 
 def _parse(raw, entities, *, turns=None, music=False, players=None):
@@ -225,19 +258,26 @@ def _parse(raw, entities, *, turns=None, music=False, players=None):
         ref = result["reference_turn"]
         _require(type(ref) is int and 0 <= ref <= turns)
         if ref:
-            _require(mode in ("context", "members", "explain", "music", "music_clarify", "music_control"))
+            _require(mode in ("context", "members", "explain", "music", "music_clarify",
+                              "music_control", "music_queue"))
         else:
             _require(mode not in ("context", "members", "explain"))
     if mode == "music_control":
         _require(set(result) == keys | {"action", "target", "value"})
         _require(valid_control({k: v for k, v in result.items() if k != "reference_turn"}, players))
         return result
-    if music and mode in ("music", "music_clarify"):
+    if music and mode in ("music", "music_clarify", "music_queue"):
+        if mode == "music_queue":
+            keys.add("tracks")
         _require(set(result) == keys | {"action", "title", "artist"})
         _require(actions == [] and result["remember"] is False)
-        _require(result["action"] in ("play", "search"))
-        _require(all(isinstance(result[k], str) and len(result[k]) <= 120
-                     for k in ("title", "artist")))
+        if mode == "music_queue":
+            _check_queue(result["action"], result["title"], result["artist"], result["tracks"])
+        else:
+            _require(result["action"] in ("play", "search"))
+            for value in (result["title"], result["artist"]):
+                _require(isinstance(value, str) and len(value) <= 120 and value.isprintable())
+                _require(not re.search(r"//|www\.|(?:https?|ftp|file|data|javascript|mailto):", song_key(value)))
         return result
     if mode == "context":
         keys.update(("ref", "op", "number"))
@@ -306,7 +346,7 @@ class Model:
         self.connect_timeout = connect_timeout
 
     def __call__(self, text: str, catalog: list[dict], *, history=None, learned=None,
-                 music=False, players=None) -> dict:
+                 music=False, players=None, now_playing=None) -> dict:
         try:
             _require(isinstance(text, str) and text.strip())
             guide, entities = _directory(catalog)
@@ -324,6 +364,8 @@ class Model:
                         for step in learned["actions"]]
             if music:
                 instructions.append(_MUSIC)
+                if now_playing and history is not None:
+                    data["now_playing"] = now_playing
             if players:
                 data["players"] = players
                 instructions.append(_PLAYERS)
