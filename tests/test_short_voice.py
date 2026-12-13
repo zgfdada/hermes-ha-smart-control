@@ -188,6 +188,31 @@ class VoicePolicyTest(unittest.IsolatedAsyncioTestCase):
         clip = self.install(total=.03)
         self.assertIsNone((await asyncio.wait_for(clip("voice"), 2))[0])
 
+    async def test_cancellation_wins_even_with_a_coarse_clock(self):
+        async def late(path, fn, fallback):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return "late transcript", "note"
+
+        self.inbound.transcribe_one_clip = late
+        clip = self.install(total=.03)
+        # The event loop may fire its timer before the policy's clock ticks.
+        with patch.object(short_voice, "time", SimpleNamespace(monotonic=lambda: 7)):
+            self.assertIsNone((await asyncio.wait_for(clip("voice"), 2))[0])
+
+    async def test_expired_probe_cannot_start_a_long_transcription(self):
+        async def late_probe(path):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return "01:30"
+
+        self.probe = late_probe
+        clip = self.install(total=.03)
+        self.assertIsNone((await asyncio.wait_for(clip("voice"), 2))[0])
+        self.assertFalse(self.calls)
+
     async def test_numeric_probe_and_no_size_guess_for_custom_duration(self):
         clip = self.install(max_duration=2)
         self.duration = 1.5

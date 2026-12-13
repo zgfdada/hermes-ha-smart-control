@@ -92,6 +92,21 @@ async def _short(path, probe, maximum):
         return False
 
 
+async def _within(coro, seconds):
+    """Keep the deadline separate from adapters that can swallow cancellation."""
+    task = asyncio.create_task(coro)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=seconds)
+        if not done:
+            raise TimeoutError
+        return task.result()
+    except (TimeoutError, asyncio.CancelledError):
+        task.cancel()
+        # A late exception is observed, but neither result nor error can reach the user.
+        task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        raise
+
+
 def _no_local(*args, **kwargs):
     return {"success": False, "error": "Cloud transcription unavailable"}
 
@@ -161,12 +176,12 @@ def attach(inbound, st, probe, policy):
             return _recognize(fn, active, deadline, stopped, current, *args, **kwargs)
 
         try:
-            short = await asyncio.wait_for(_short(path, probe, active.max_duration), active.total)
+            short = await _within(_short(path, probe, active.max_duration), active.total)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return _TIMEOUT
             if short:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return _TIMEOUT
-                result = await asyncio.wait_for(original(path, recognize, _no_local), remaining)
+                result = await _within(original(path, recognize, _no_local), remaining)
                 return result if time.monotonic() < deadline else _TIMEOUT
         except TimeoutError:
             log.warning("HA Smart STT deadline reached")
