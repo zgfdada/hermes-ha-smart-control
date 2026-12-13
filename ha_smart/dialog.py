@@ -125,7 +125,8 @@ class Snapshot:
 
 def follow_up(previous, answer, rows, home):
     """Return a reply or intent plus the snapshot safe to retain after a read."""
-    if previous is None:
+    if (not isinstance(previous, Snapshot)
+            or not 0 <= time.monotonic() - previous.created < _READ_SECONDS):
         raise PlanError(_ASK)
     if answer["mode"] == "context" and answer.get("op") != "query":
         return previous.control(answer, rows), None

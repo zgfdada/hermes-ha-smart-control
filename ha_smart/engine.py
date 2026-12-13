@@ -1,10 +1,11 @@
-"""One classification on cache miss, deterministic execution, verified learning."""
+"""One classification per miss or contextual request, then checked execution."""
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 from .dialog import Snapshot, follow_up
 from .plan import PlanError, bind, execute
+from .songloft import SongHint, music_request, run_song
 from .store import digest, learnable
 
 log = logging.getLogger(__name__)
@@ -52,7 +53,7 @@ def ready(db, cfg, home):
 
 
 def run(db, cfg, home, infer, text, owner, *, request_id="", cancel=None, check_config=None,
-        dialog=None, session_key=""):
+        dialog=None, session_key="", history=None):
     """Call only for an authorized principal. The CLI forces preview for every invocation."""
     def check():
         if cancel is not None and cancel.is_set():
@@ -66,10 +67,17 @@ def run(db, cfg, home, infer, text, owner, *, request_id="", cancel=None, check_
     revision, rows = ready(db, cfg, home)
     check()
     thread = (owner, session_key)
-    auth = digest([revision, cfg.senders, cfg.prefix, cfg.dry_run, cfg.learn])
+    auth = digest([revision, asdict(cfg)])
     if not session_key:
         dialog = None
+        history = None
+    if history is not None and not cfg.context:
+        history.clear(thread)
+        history = None
     previous = dialog.take(thread, auth) if dialog is not None else None
+    turns = history.get(thread, auth) if history is not None else None
+    if turns is not None:
+        previous = dialog = None
     issued = False
     verified = True
 
@@ -80,6 +88,11 @@ def run(db, cfg, home, infer, text, owner, *, request_id="", cancel=None, check_
         if check_config is not None:
             check_config()
         check()
+
+    def finish(result, anchor=None):
+        if history is not None and not (cancel and cancel.is_set()):
+            history.put(thread, auth, text, result.reply, anchor=anchor)
+        return result
 
     class CheckedHome:
         def states(self, ids):
@@ -101,37 +114,67 @@ def run(db, cfg, home, infer, text, owner, *, request_id="", cancel=None, check_
 
     checked = CheckedHome()
     cached = db.lookup(owner, text, revision) if cfg.learn else None
-    hit = cached is not None
+    hit = cached is not None and not cfg.context
     remember = False
     if not hit:
-        answer = infer(text, rows)
+        answer = dict(infer(text, rows, history=turns, learned=cached)
+                      if turns is not None else infer(text, rows))
         check()
         mode = answer["mode"]
+        ref = answer.pop("reference_turn", None)
+        if turns is not None:
+            if (type(ref) is not int or not 0 <= ref <= len(turns)
+                    or (ref and mode not in ("context", "members", "explain", "music", "music_clarify"))
+                    or (not ref and mode in ("context", "members", "explain"))):
+                raise PlanError("无法核实引用的对话，请重新说明。")
+            if ref:
+                previous = history.anchor(thread, auth, ref)
+        elif ref is not None:
+            raise PlanError("本次没有可引用的问答。")
         if mode not in ("control", "query") and answer.get("actions"):
             raise PlanError("无法核实操作。")
         if mode == "native":
             return Result("请描述要查询或控制的家居设备。", native=True)
+        if mode in ("music", "music_clarify"):
+            if not cfg.songloft.enabled or (ref and not isinstance(previous, SongHint)):
+                raise PlanError("请核对点歌配置并重新说明歌名。")
+            hint = music_request(text, answer, previous if ref else None)
+            if mode == "music_clarify" or not (hint.title or hint.artist):
+                return finish(Result("请补充要查找或播放的歌名或歌手。"), hint)
+            unchanged()
+
+            def submitted():
+                # A completed or uncertain write must not become a pending song request.
+                nonlocal hint
+                hint = None
+                if history is not None:
+                    history.discard_anchors(thread, auth, SongHint)
+
+            reply = run_song(cfg.songloft, answer, dry_run=cfg.dry_run, check=unchanged,
+                             on_submit=submitted)
+            return finish(Result(reply), hint)
         if mode == "clarify":
-            return Result("请说明具体房间、设备和操作，本次未执行。")
+            return finish(Result("请说明具体房间、设备和操作，本次未执行。"))
         if mode == "ack":
             replies = {"hello": "你好！", "thanks": "不客气。", "noted": "明白了。"}
             if answer.get("kind") not in replies:
                 raise PlanError("无法核实回复类型。")
             if dialog is not None:
                 dialog.put(thread, previous)
-            return Result(replies[answer["kind"]])
+            return finish(Result(replies[answer["kind"]]))
         if mode in ("members", "explain", "context"):
             unchanged()
             intent, retained = follow_up(previous, answer, rows, checked)
             if isinstance(intent, str):
                 unchanged()
-                dialog.put(thread, retained)
-                return Result(intent)
+                if dialog is not None:
+                    dialog.put(thread, retained)
+                return finish(Result(intent), retained)
         elif mode in ("control", "query"):
             intent = {"actions": answer["actions"]}
             if mode == "query" and any(step.get("op") != "query" for step in intent["actions"]):
                 raise PlanError("查询不能控制设备。")
-            remember = answer.get("remember") is True
+            remember = answer.get("remember") is True and not turns
         else:
             raise PlanError("无法核实操作。")
     else:
@@ -140,15 +183,17 @@ def run(db, cfg, home, infer, text, owner, *, request_id="", cancel=None, check_
     trace = {}
 
     def capture(outcome):
+        snapshot = Snapshot.capture(auth, intent, plan, trace, outcome)
         if dialog is not None and not (cancel and cancel.is_set()):
-            dialog.put(thread, Snapshot.capture(auth, intent, plan, trace, outcome))
+            dialog.put(thread, snapshot)
+        return snapshot
 
     try:
         reply = execute(plan, checked, dry_run=cfg.dry_run, trace=trace)
-    except PlanError:
-        capture("unconfirmed" if issued else "blocked")
+    except PlanError as exc:
+        finish(Result(str(exc)), capture("unconfirmed" if issued else "blocked"))
         raise
-    capture("preview" if cfg.dry_run else "confirmed")
+    anchor = capture("preview" if cfg.dry_run else "confirmed")
     stored = False
     if (cfg.learn and not cfg.dry_run and remember and verified and learnable(text)
             and not any(step.get("background") for step in intent["actions"])
@@ -161,4 +206,4 @@ def run(db, cfg, home, infer, text, owner, *, request_id="", cancel=None, check_
         except Exception:
             # A cache write failure is never a reason to run the operation again.
             log.warning("Command verified but learning failed")
-    return Result(reply, hit, stored)
+    return finish(Result(reply, hit, stored), anchor)

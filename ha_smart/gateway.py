@@ -13,12 +13,14 @@ from .config import Config, load, root, secrets
 from .dialog import Dialog
 from .engine import run
 from .ha import HomeAssistant
+from .history import History
 from .model import Model
 from .plan import PlanError
 from .store import Store, digest
 
 _gate = threading.Lock()
 _dialog = Dialog()
+_history = History()
 _pending = {}
 _pending_lock = threading.Lock()
 _audio = re.compile(r'"([^"\r\n]+)"\r?\n\[User sent audio: [^\]\r\n]+\]')
@@ -40,9 +42,9 @@ def services(directory, cfg: Config):
     token, key = secrets(directory)
     ha = HomeAssistant(cfg.url, token, timeout=cfg.timeouts.ha)
 
-    def infer(text, rows):
+    def infer(text, rows, **kwargs):
         return Model(cfg.base_url, key, cfg.model, timeout=cfg.timeouts.model,
-                     connect_timeout=cfg.timeouts.connect)(text, rows)
+                     connect_timeout=cfg.timeouts.connect)(text, rows, music=cfg.songloft.enabled, **kwargs)
     return ha, infer
 
 
@@ -64,7 +66,7 @@ def _process(directory, cfg, text, owner, request_id, cancel, session_key):
             session = digest([str(directory), session_key]) if session_key else ""
             result = run(Store(directory / "index.sqlite3"), cfg, ha, infer, text, owner,
                          request_id=request_id, cancel=cancel, check_config=check_config,
-                         dialog=_dialog, session_key=session)
+                         dialog=_dialog, session_key=session, history=_history)
             if result.native and not cfg.prefix:
                 return None
             log.info("HA Smart Control hit=%s learned=%s preview=%s",

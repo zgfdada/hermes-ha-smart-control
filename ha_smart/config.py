@@ -57,6 +57,45 @@ def _settings(cls, values):
 
 
 @dataclass(frozen=True)
+class Songloft:
+    enabled: bool = False
+    url: str = ""
+    account_id: str = ""
+    device_id: str = ""
+    online: bool = False
+    media_hosts: tuple[str, ...] = ()
+    timeout: float = 8
+
+
+def _songloft(values):
+    if not isinstance(values, dict) or set(values) - Songloft.__dataclass_fields__.keys():
+        raise ValueError("请核对 Songloft 配置项")
+    hosts = values.get("media_hosts", [])
+    if not isinstance(hosts, list) or not all(
+        isinstance(v, str) and len(v) <= 253 and re.fullmatch(
+            r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", v)
+        for v in hosts
+    ):
+        raise ValueError("请使用完整的小写音频域名，不能使用通配符")
+    settings = Songloft(**{**values, "media_hosts": tuple(hosts)})
+    if type(settings.enabled) is not bool or type(settings.online) is not bool:
+        raise ValueError("Songloft 开关必须使用布尔值")
+    if type(settings.timeout) not in (int, float) or not 0 < settings.timeout <= 60:
+        raise ValueError("请核对 Songloft 单次请求超时")
+    if not all(isinstance(v, str) and not re.search(r"[\s\\\x00-\x1f\x7f]", v)
+               for v in (settings.url, settings.account_id, settings.device_id)):
+        raise ValueError("请核对 Songloft 地址、账号和设备标识")
+    if settings.enabled and not (settings.url and settings.account_id and settings.device_id):
+        raise ValueError("启用点歌前请指定 Songloft 地址、账号和设备")
+    if settings.url:
+        url = urlsplit(settings.url)
+        if (url.scheme not in ("http", "https") or not url.hostname or url.username is not None
+                or url.port == 0 or url.path not in ("", "/") or "?" in settings.url or "#" in settings.url):
+            raise ValueError("请使用不含凭据和路径的 Songloft 根地址")
+    return settings
+
+
+@dataclass(frozen=True)
 class Config:
     url: str
     senders: tuple[str, ...] = ()
@@ -72,6 +111,8 @@ class Config:
     voice: bool = False
     timeouts: Timeouts = field(default_factory=Timeouts)
     short_voice: ShortVoice = field(default_factory=ShortVoice)
+    context: bool = False
+    songloft: Songloft = field(default_factory=Songloft)
 
 
 def load(directory):
@@ -86,8 +127,9 @@ def load(directory):
         data[key] = tuple(values)
     data["timeouts"] = _settings(Timeouts, data.get("timeouts", {}))
     data["short_voice"] = _settings(ShortVoice, data.get("short_voice", {}))
+    data["songloft"] = _songloft(data.get("songloft", {}))
     cfg = Config(**data)
-    if any(type(s) is not bool for s in (cfg.dry_run, cfg.learn, cfg.voice)):
+    if any(type(s) is not bool for s in (cfg.dry_run, cfg.learn, cfg.voice, cfg.context)):
         raise ValueError("开关必须使用布尔值")
     if type(cfg.refresh_hours) is not int or cfg.refresh_hours < 1:
         raise ValueError("目录刷新间隔须为正整数")

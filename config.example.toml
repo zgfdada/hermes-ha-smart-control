@@ -6,6 +6,7 @@ senders = []  # 例如 ["telegram:123456789"]，仅私聊
 prefix = "家居"  # 专用机器人可设为 ""。届时未命中词库的普通消息也会发往解析模型。
 dry_run = true
 learn = true
+context = false # 启用后每条指令都让模型参考本插件在同一私聊中处理的最近三轮问答
 voice = false  # 仅在明确启用且网关支持可信会话标识时接收单条语音转写。
 refresh_hours = 24
 
@@ -33,3 +34,14 @@ attempt = 6        # 单次网络超时上限
 retries = 1        # 可设为 0 或 1
 retry_delay = 0    # 0 表示立即重试
 min_remaining = 1.5 # 扣除间隔后剩余时间须大于此值
+
+# 可选的音箱点歌。仅使用单独的 HA_SMART_SONGLOFT_TOKEN 环境变量。
+# 请先阅读 docs/songloft.md 并保持 dry_run = true 进行查歌预演。
+[songloft]
+enabled = false
+url = ""           # Songloft 根地址，优先使用 HTTPS
+account_id = ""    # MIoT 插件内的账号标识
+device_id = ""     # 绑定单个小爱音箱 Play L05B
+online = false     # 本地和库内远程歌曲未命中后才允许查询 Starlight
+media_hosts = []   # 允许的在线 MP3 直链域名，例如 ["audio.example.org"]
+timeout = 8        # 单次网络操作超时，单位为秒

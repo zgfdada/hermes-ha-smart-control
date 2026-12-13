@@ -38,6 +38,13 @@ def doctor(directory, cfg):
         "授权用户": bool(cfg.senders), "实控范围": bool(cfg.areas or cfg.entities),
     }
     t = cfg.timeouts
+    print("最近三轮上下文", "开启" if cfg.context else "关闭")
+    print("Songloft 点歌", "关闭" if not cfg.songloft.enabled else
+          "本地优先，允许在线搜索" if cfg.songloft.online else "仅使用库内歌曲（含已入库远程歌曲）")
+    if cfg.songloft.enabled:
+        checks["Songloft 令牌"] = bool(os.getenv("HA_SMART_SONGLOFT_TOKEN", "").strip())
+        if cfg.songloft.online and not cfg.dry_run:
+            checks["在线音频域名"] = bool(cfg.songloft.media_hosts)
     print("家居语音入口", "开启" if cfg.voice else "关闭")
     print(f"超时设置 家居 {t.gateway:g}s，HA {t.ha:g}s，语义模型 {t.model:g}s，建连 {t.connect:g}s")
     p = cfg.short_voice
@@ -79,11 +86,10 @@ def main(args=None):
             sample = (BASE / "config.example.toml").read_text(encoding="utf-8")
             if opts.openai_voice:
                 # Edit only the packaged template and keep its inline setup instructions.
-                for flag in ("voice", "enabled"):
-                    switch = f"\n{flag} = false"
+                for switch in ("\nvoice = false", "\n[short_voice]\nenabled = false"):
                     if sample.count(switch) != 1:
                         raise ValueError("语音预设模板不匹配")
-                    sample = sample.replace(switch, f"\n{flag} = true")
+                    sample = sample.replace(switch, switch.removesuffix("false") + "true")
             _create(directory / "config.toml", sample.encode("utf-8"))
             if opts.openai_voice:
                 print("已预设家居语音与当前网关的短语音策略，保留预演。请核对现有 OpenAI 转写配置并运行 doctor。")

@@ -1,6 +1,6 @@
 ---
 name: hermes-ha-smart-control
-description: 安装、配置、升级和排查 Hermes HA Smart Control 插件，检查 OpenAI 短语音超时与重试、Home Assistant 静态目录、SQLite 命令学习和预演结果。仅用于插件维护，日常开关灯和调温由网关直接处理。
+description: 安装、配置、升级和排查 Hermes HA Smart Control 插件，检查 OpenAI 短语音超时与重试、Home Assistant 静态目录、SQLite 命令学习、三轮上下文、Songloft 点歌和预演结果。仅用于插件维护，日常指令由网关直接处理。
 license: MIT
 ---
 
@@ -22,7 +22,9 @@ license: MIT
 
 ## 维护
 
-- 升级 v0.3.0 无需迁移数据库。先用模拟灯组核对明确数量、仅作说明的设备和连续追问。旧词条若有误，确认影响后用 `forget` 清除。不要删除整个索引。
+- 升级 v0.4.0 无需迁移数据库。先用模拟灯组核对明确数量、仅作说明的设备和连续追问。旧词条若有误，确认影响后用 `forget` 清除。不要删除整个索引。
+- 顶层 `context` 默认关闭。启用前说明同一私聊线程最近三轮插件问答会发给模型，学过的说法也会解析，携带非空历史时不学习。问答触发敏感过滤时清空该线程历史，配置、权限范围或目录版本变化及进程重启后历史失效。
+- `[songloft]` 默认关闭。按插件根目录的 `docs/songloft.md` 配置单台音箱，只通过环境变量 `HA_SMART_SONGLOFT_TOKEN` 提供令牌。启用在线搜索前说明预演也可能外发歌名。先文字查歌，按需验证语音查歌。开启上下文后补充查歌条件仍只查歌。预演不验证真实播放。
 - 已有配置只合并需要的项目。按 `docs/voice.md` 核对当前转写服务和私聊身份。顶层 `voice = true` 允许家居语音。`[short_voice]` 中 `enabled = true` 单独启用短语音策略。不要自行切换云端、复制其他配置的密钥、提交历史录音、叠加已有重试插件或把短语音超时写成全局 SDK 超时。
 - 先用 `python -m ha_smart doctor` 检查 `[timeouts]` 和 `[short_voice]`。获准重新加载后查 `HA Smart STT registered`。测试优先运行 `python tests/verify_hermes.py`，核对短语音瞬时故障最多重试一次、长语音保留原超时、超时不重发设备操作。单独报告离线检查、网关注册和实际语音验证的结果。
 

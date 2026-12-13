@@ -1,3 +1,3 @@
 """Local command index for Home Assistant."""
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
