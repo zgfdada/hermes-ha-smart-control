@@ -1,4 +1,6 @@
 """Songloft music requests for one bound speaker, using only fixed plugin routes."""
+import base64
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -7,7 +9,7 @@ import re
 import socket
 import unicodedata
 from dataclasses import dataclass
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from .plan import PlanError
 
@@ -31,7 +33,8 @@ def _key(text):
 
 def _plain(value):
     return (isinstance(value, str) and len(value) <= 120 and (not value or value.strip())
-            and not re.search(r"[\x00-\x1f<>\\{}]|://|密码|验证码|密钥|\d{10,}", value))
+            and not re.search(r"[\x00-\x1f<>\\{}]|://|密码|验证码|密钥|\d{10,}|bearer\s+"
+                              r"|(?:token|key|cookie|authorization|passwd)\s*[:=]", value, re.I))
 
 
 @dataclass(frozen=True)
@@ -95,13 +98,18 @@ def _managed(row):
             and (not link or link.partition("?")[0] == f"/api/v1/songs/{row['id']}/play"))
 
 
-def _library(api, title, artist):
+def _catalog(api):
     lists = [p for p in api("miot/playlists") if p.get("is_virtual") is True]
     _require(len(lists) == 1)
     pid = lists[0]["id"]
     _require(type(pid) is int and pid > 0)
     rows = api(f"miot/playlists/{pid}/songs")
     _require(isinstance(rows, list) and len(rows) == lists[0]["song_count"])
+    return pid, rows
+
+
+def _library(api, title, artist):
+    pid, rows = _catalog(api)
     for kind in ("local", "remote") if title else ("local",):
         song = _pick((s for s in rows if s.get("type") == kind and _managed(s)), title, artist)
         if song:
@@ -273,7 +281,52 @@ def _stream(api, song, cfg, check):
                 raise
 
 
-def run_song(settings, intent, *, dry_run, check, on_submit=None):
+class _API:
+    """One operation, at most one mutating request, including uncertain submissions."""
+    def __init__(self, settings, check, *, writable=False, on_submit=None):
+        self.settings = settings
+        self.check = check
+        self.writable = writable
+        self.on_submit = on_submit
+        self.submitted = False
+        self.token = os.environ.get("HA_SMART_SONGLOFT_TOKEN", "").strip()
+
+    def __call__(self, path, body=None, *, write=False):
+        _require(self.settings.enabled and self.token)
+        base = urlsplit(self.settings.url)
+        cls = http.client.HTTPSConnection if base.scheme == "https" else http.client.HTTPConnection
+        conn = cls(base.hostname, base.port, timeout=self.settings.timeout)
+        try:
+            data = json.dumps(body).encode() if body is not None else None
+            media = path.startswith("media-players")
+            endpoint = ("/api/v1/" if media else "/api/v1/jsplugin/") + path
+            self.check()
+            if write:
+                _require(self.writable and body is not None and not self.submitted)
+                self.submitted = True
+                if self.on_submit:
+                    self.on_submit()
+            conn.request("GET" if data is None else "POST", endpoint, body=data, headers={
+                "Authorization": "Bearer " + self.token, "Content-Type": "application/json"})
+            res = conn.getresponse()
+            if media and write:
+                _require(res.status == 204)
+                return None
+            _require(res.status == 200)
+            raw = res.read(16 * 1024 * 1024 + 1)
+            _require(len(raw) <= 16 * 1024 * 1024)
+            reply = json.loads(raw)
+            if media:
+                return reply
+            if path == "starlight/api/music/url" and reply.get("url"):
+                return reply
+            _require(reply.get("success") is True)
+            return reply["data"]
+        finally:
+            conn.close()
+
+
+def run_song(settings, intent, *, dry_run, check, on_submit=None, on_play=None):
     """Handle a validated music intent. No HA or model credentials are used here."""
     if not settings.enabled:
         return "未启用 Songloft 点歌。"
@@ -283,39 +336,10 @@ def run_song(settings, intent, *, dry_run, check, on_submit=None):
             or not all(_plain(intent[k]) for k in ("title", "artist"))
             or not (intent["title"] or intent["artist"])):
         return "请明确要查找或播放的歌名或歌手。"
-    token = os.environ.get("HA_SMART_SONGLOFT_TOKEN", "").strip()
-    if not token:
+    api = _API(settings, check, writable=dry_run is False and intent["action"] == "play",
+               on_submit=on_submit)
+    if not api.token:
         return "请先配置 Songloft 专用令牌。"
-    base = urlsplit(settings.url)
-    submitted = False
-
-    def api(path, body=None, *, write=False):
-        nonlocal submitted
-        cls = http.client.HTTPSConnection if base.scheme == "https" else http.client.HTTPConnection
-        conn = cls(base.hostname, base.port, timeout=settings.timeout)
-        try:
-            data = json.dumps(body).encode() if body is not None else None
-            endpoint = base.path.rstrip("/") + "/api/v1/jsplugin/" + path
-            check()
-            if write:
-                _require(dry_run is False and intent["action"] == "play" and not submitted)
-                submitted = True
-                if on_submit:
-                    on_submit()
-            conn.request("GET" if data is None else "POST", endpoint, body=data, headers={
-                "Authorization": "Bearer " + token, "Content-Type": "application/json"})
-            res = conn.getresponse()
-            _require(res.status == 200)
-            raw = res.read(16 * 1024 * 1024 + 1)
-            _require(len(raw) <= 16 * 1024 * 1024)
-            reply = json.loads(raw)
-            if path == "starlight/api/music/url" and reply.get("url"):
-                return reply
-            _require(reply.get("success") is True)
-            return reply["data"]
-        finally:
-            conn.close()
-
     failure = "Songloft 曲库暂时无法核实，本次未播放。"
     try:
         title, artist = intent["title"], intent["artist"]
@@ -347,13 +371,229 @@ def run_song(settings, intent, *, dry_run, check, on_submit=None):
         target = _target(api, settings)
         result = api(endpoint, dict(target, **payload), write=True)
         if endpoint == "miot/player/play":
-            _require(result["current_song"]["id"] == payload["song_id"])
+            song_id = result["current_song"]["id"]
+            _require(type(song_id) is int and song_id == payload["song_id"])
         else:
             _require(isinstance(result, dict) and result.get("message") == "playing url")
+        if on_play:
+            on_play(dict(direct=endpoint == "miot/mina/play-url", song_id=payload.get("song_id"),
+                         artist=artist if not title else ""))
         return f"已提交播放{label}。"
     except PlanError:
         raise
     except _Ambiguous:
         return "有多个同名版本，请补充歌手。"
     except _FAILURES:
-        return "音箱投放结果未确认，请核对后再操作。" if submitted else failure
+        return "音箱投放结果未确认，请核对后再操作。" if api.submitted else failure
+
+
+_STATES = {"playing": "播放中", "paused": "已暂停", "stopped": "已停止"}
+_TRANSPORT = {"pause": "暂停", "resume": "继续播放", "stop": "停止播放",
+              "previous": "上一首", "next": "下一首"}
+_MODES = {"repeat_one": ("single", "单曲循环"), "repeat_all": ("loop", "列表循环"),
+          "single": ("singlePlay", "单曲播放"), "sequence": ("order", "顺序播放"),
+          "shuffle": ("random", "随机播放")}
+_STEPS = {"volume_up": 5, "volume_down": 5, "forward": 15, "backward": 15}
+_READ = {"status", "current", "volume"}
+_ACTIONS = _READ.union(_MODES, _TRANSPORT, _STEPS, {"volume_set", "restart", "seek"})
+
+
+def _mina(api, target):
+    status = api("miot/mina/status?" + urlencode(target))
+    _require(status["state"] in _STATES)
+    return status
+
+
+def _volume(status):
+    value = status["volume"]
+    _require(type(value) is int and 0 <= value <= 100)
+    return value
+
+
+def speaker_state(settings, *, check):
+    """Return only the player's current state and validated HA-style attributes."""
+    try:
+        api = _API(settings, check)
+        status = _mina(api, _target(api, settings))
+        attrs = {}
+        if status.get("volume") is not None:
+            attrs["volume_level"] = _volume(status) / 100
+        if type(status.get("position")) in (float, int) and 0 <= status["position"] <= 86400:
+            attrs["media_position"] = status["position"]
+        return dict(state="idle" if status["state"] == "stopped" else status["state"],
+                    attributes=attrs)
+    except PlanError:
+        raise
+    except _FAILURES:
+        raise PlanError("无法核实绑定音箱的实时状态。") from None
+
+
+def _media_action(api, target, action):
+    """Resolve queue capabilities *before* dispatch. Never try a second write path."""
+    pair = json.dumps([target["account_id"], target["device_id"]], ensure_ascii=False,
+                      separators=(",", ":"))
+    key = hashlib.sha256(("plugin:miot\0speaker:" + pair).encode()).digest()
+    player_id = base64.urlsafe_b64encode(key).decode().rstrip("=")
+    command = "play" if action == "resume" else action
+    try:
+        players = [p for p in api("media-players")["devices"] if p["id"] == player_id]
+        _require(len(players) == 1)
+        player = players[0]
+        _require(player["type"] == "speaker" and player["available"] is True)
+        _require(isinstance(player["capabilities"], list) and command in player["capabilities"])
+    except PlanError:
+        raise
+    except _FAILURES:
+        return False
+    api(f"media-players/{player_id}/actions", dict(action=command), write=True)
+    return True
+
+
+def _artist_track(api, target, queue, playback, direction):
+    artist = playback["artist"]
+    current = queue["current_song"]["id"]
+    _require(_plain(artist) and type(current) is int and current == playback["song_id"])
+    pid, rows = _catalog(api)
+    _require(queue["playlist_id"] == pid)
+    choices, ids = {}, {}
+    for i, song in enumerate(rows):
+        if (song.get("type") != "local" or not _managed(song)
+                or _key(song.get("artist") or "") != _key(artist)):
+            continue
+        _require(song["id"] not in ids and song.get("title") and _plain(song["title"]))
+        title = _key(song["title"])
+        ids[song["id"]] = title
+        if title not in choices or str(song.get("format", "")).lower() == "flac":
+            choices[title] = (i, song["id"])
+    _require(current in ids and _key(queue["current_song"]["title"]) == ids[current])
+    if len(choices) < 2:
+        return None
+    offset = 1 if direction == "next" else -1
+    titles = list(choices)
+    index, song_id = choices[titles[(titles.index(ids[current]) + offset) % len(titles)]]
+    result = api("miot/player/play", dict(target, playlist_id=pid, song_id=song_id,
+                                         start_index=index, play_mode="singlePlay"), write=True)
+    actual = result["current_song"]["id"]
+    _require(type(actual) is int and actual == song_id)
+    return dict(direct=False, song_id=song_id, artist=artist)
+
+
+def _transport(api, target, queue, action, playback, on_play):
+    accepted = f"已提交音箱{_TRANSPORT[action]}请求。"
+    if (action in ("next", "previous") and not playback.get("artist")
+            and queue.get("play_mode") in ("order", "singlePlay")):
+        idx = queue.get("current_index")
+        if type(idx) is int:
+            if idx == 0 and action == "previous":
+                return "已经是歌单第一首。"
+            if action == "next":
+                count, = [p["song_count"] for p in api("miot/playlists")
+                          if p["id"] == queue["playlist_id"]]
+                _require(type(count) is int and 0 <= idx < count)
+                if idx == count - 1:
+                    return "已经是歌单最后一首。"
+    if action in ("next", "previous") and playback.get("artist"):
+        changed = _artist_track(api, target, queue, playback, action)
+        if not changed:
+            return "本地曲库中没有这位歌手的其他歌曲。"
+        if on_play:
+            on_play(changed)
+    elif queue and _media_action(api, target, action):
+        return accepted
+    elif action in ("next", "previous"):
+        result = api("miot/player/" + action, target, write=True)
+        song_id = result["current_song"]["id"]
+        _require(result["state"] in ("paused", "playing") and type(song_id) is int and song_id > 0)
+        if on_play:
+            on_play(dict(direct=False, song_id=song_id, artist=""))
+    elif action == "stop" and queue:
+        _require(api("miot/player/stop", target, write=True)["message"] == "playlist stopped")
+    else:
+        expected = {"pause": "paused", "resume": "resumed", "stop": "stopped"}[action]
+        _require(api("miot/mina/" + action, target, write=True)["message"] == expected)
+    return accepted
+
+
+def _seek(api, target, queue, action, value):
+    duration = queue.get("duration") or queue["current_song"]["duration"]
+    _require(type(duration) in (float, int) and 3 <= duration <= 86400)
+    if action in ("forward", "backward"):
+        pos = queue["position"]
+        _require(type(pos) in (float, int) and 0 <= pos <= duration)
+        value = int(pos) + (value if action == "forward" else -value)
+        value = max(0, min(int(duration) - 3, value))
+    elif action == "restart":
+        value = 0
+    if not 0 <= value <= duration - 3:
+        return "指定进度超出歌曲可跳转范围，本次未操作。"
+    result = api("miot/player/seek", dict(target, position=value), write=True)
+    _require(type(result["position"]) in (int, float) and result["position"] == value)
+    return f"已提交跳转到第 {value} 秒的请求。"
+
+
+def control_speaker(settings, action, value, *, dry_run, check, playback=None, on_play=None,
+                    on_submit=None):
+    """Control only the configured speaker. An uncertain submission is never replayed."""
+    if not settings.enabled:
+        return "未启用 Songloft 点歌。"
+    if not isinstance(action, str) or action not in _ACTIONS:
+        return "不支持这项音箱操作。"
+    if action in _STEPS and value is None:
+        value = _STEPS[action]
+    if action in _STEPS or action in ("volume_set", "seek"):
+        low = 1 if action in _STEPS else 0
+        high = 100 if action.startswith("volume") else 86400
+        if type(value) is not int or not low <= value <= high:
+            return "请核对音量百分比或播放秒数，本次未操作。"
+    elif value is not None:
+        return "请核对音箱操作参数，本次未操作。"
+    api = _API(settings, check, writable=dry_run is False and action not in _READ,
+               on_submit=on_submit)
+    if not api.token:
+        return "请先配置 Songloft 专用令牌。"
+    if dry_run and action not in _READ:
+        return "预演匹配到音箱操作，未下发。"
+    try:
+        target = _target(api, settings)
+        status = _mina(api, target)
+        if action == "status":
+            return f"音箱{_STATES[status['state']]}。"
+        if action == "volume":
+            return f"音箱音量为 {_volume(status)}%。"
+        if action == "resume" and status["state"] != "paused":
+            return "小爱音箱没有可继续的暂停曲目。"
+        if action == "pause" and status["state"] != "playing":
+            return "小爱音箱当前没有正在播放的曲目。"
+        if action.startswith("volume_"):
+            if action != "volume_set":
+                value = max(0, min(100, _volume(status) + (value if action == "volume_up" else -value)))
+            result = api("miot/mina/volume", dict(target, volume=value), write=True)
+            _require(result["message"] == "success")
+            return f"已提交音箱音量设置，目标 {value}%。"
+
+        playback = playback or {}
+        queue = None
+        if not playback.get("direct"):
+            info = api("miot/player/status?" + urlencode(target))
+            if info.get("current_song") and info.get("state") in ("playing", "paused"):
+                queue = info
+        if action == "current":
+            title = queue["current_song"].get("title") if queue else None
+            return f"音箱当前曲目《{title}》。" if title and _plain(title) else "无法确认当前曲名。"
+        if not queue and action not in ("pause", "resume", "stop"):
+            return "没有可核实的播放队列，直链歌曲不支持这项操作。"
+        if action in _TRANSPORT:
+            return _transport(api, target, queue, action, playback, on_play)
+        if action in _MODES:
+            if playback.get("artist") and action not in ("repeat_one", "single"):
+                return "按歌手点歌时不切换到全库播放模式。"
+            mode, label = _MODES[action]
+            result = api("miot/player/mode", dict(target, play_mode=mode), write=True)
+            _require(result["play_mode"] == mode)
+            return f"已提交音箱{label}请求。"
+        return _seek(api, target, queue, action, value)
+    except PlanError:
+        raise
+    except _FAILURES:
+        return ("音箱操作结果未确认，请核对后再操作。" if api.submitted else
+                "无法核实绑定音箱或当前播放状态，本次未操作。")

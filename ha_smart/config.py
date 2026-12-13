@@ -96,6 +96,40 @@ def _songloft(values):
 
 
 @dataclass(frozen=True)
+class Media:
+    enabled: bool = False
+    players: dict = field(default_factory=dict)
+    speaker_entity: str = ""
+    speaker_names: tuple[str, ...] = ("小爱音箱", "小爱")
+
+
+def _media(values, songloft):
+    if not isinstance(values, dict) or set(values) - Media.__dataclass_fields__.keys():
+        raise ValueError("请核对媒体控制配置")
+
+    def names(group):
+        if not (isinstance(group, list) and 1 <= len(group) <= 16 and all(
+                isinstance(name, str) and name == name.strip() and
+                re.fullmatch(r"[\w -]{1,48}", name) for name in group)):
+            raise ValueError("请为播放器提供明确的名称或别名")
+        return tuple(dict.fromkeys(group))
+
+    players = values.get("players", {})
+    if (not isinstance(players, dict) or len(players) > 32 or
+            not all(re.fullmatch(r"media_player\.[a-z0-9_]+", eid) for eid in players)):
+        raise ValueError("请仅配置明确的 media_player 实体")
+    cfg = Media(enabled=values.get("enabled", False),
+                players={eid: names(group) for eid, group in players.items()},
+                speaker_entity=values.get("speaker_entity", ""),
+                speaker_names=names(values.get("speaker_names", list(Media.speaker_names))))
+    if (type(cfg.enabled) is not bool or not isinstance(cfg.speaker_entity, str)
+            or cfg.speaker_entity and cfg.speaker_entity not in players
+            or cfg.enabled and not (players or songloft.enabled)):
+        raise ValueError("请核对媒体控制开关、播放器名单和音箱关联")
+    return cfg
+
+
+@dataclass(frozen=True)
 class Config:
     url: str
     senders: tuple[str, ...] = ()
@@ -113,6 +147,7 @@ class Config:
     short_voice: ShortVoice = field(default_factory=ShortVoice)
     context: bool = False
     songloft: Songloft = field(default_factory=Songloft)
+    media: Media = field(default_factory=Media)
 
 
 def load(directory):
@@ -128,6 +163,7 @@ def load(directory):
     data["timeouts"] = _settings(Timeouts, data.get("timeouts", {}))
     data["short_voice"] = _settings(ShortVoice, data.get("short_voice", {}))
     data["songloft"] = _songloft(data.get("songloft", {}))
+    data["media"] = _media(data.get("media", {}), data["songloft"])
     cfg = Config(**data)
     if any(type(s) is not bool for s in (cfg.dry_run, cfg.learn, cfg.voice, cfg.context)):
         raise ValueError("开关必须使用布尔值")

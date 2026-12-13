@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 
 _ENTITY = re.compile(r"(?:light|climate)\.[a-z0-9_]+")
+_PLAYER = re.compile(r"media_player\.[a-z0-9_]+")
 
 
 class HomeAssistantError(RuntimeError):
@@ -33,6 +34,12 @@ def _targets(ids, domain=None):
         if domain is not None and item.split(".", 1)[0] != domain:
             raise ValueError("实体与服务类型不符")
     return list(dict.fromkeys(ids))
+
+
+def _player_id(entity_id):
+    if not isinstance(entity_id, str) or not _PLAYER.fullmatch(entity_id):
+        raise ValueError("需要具体的播放器实体")
+    return entity_id
 
 
 def _index(rows, key):
@@ -199,6 +206,41 @@ class HomeAssistant:
             raise
         except Exception:
             raise HomeAssistantError("无法同步 HA 目录，请检查 WebSocket 连接和注册表格式") from None
+
+    def player_state(self, entity_id: str) -> dict:
+        """One live player only. It never joins the light/climate catalog."""
+        row = self._request("states/" + _player_id(entity_id))
+        if (not isinstance(row, dict) or row.get("entity_id") != entity_id
+                or not isinstance(row.get("state"), str) or not row["state"]
+                or not isinstance(row.get("attributes"), dict)):
+            raise HomeAssistantError("HA 未返回指定播放器的完整状态")
+        return row
+
+    def player_service(self, entity_id: str, service: str, data: dict) -> None:
+        """Rebuild the payload from allowed fields. Never replay a player write."""
+        payload = {"entity_id": _player_id(entity_id)}
+        if not isinstance(data, dict):
+            raise ValueError("播放器参数无效")
+        if service in ("media_pause", "media_play", "media_stop", "media_next_track",
+                       "media_previous_track") and not data:
+            pass
+        elif (service == "volume_set" and set(data) == {"volume_level"}
+              and type(data["volume_level"]) in (float, int) and 0 <= data["volume_level"] <= 1):
+            payload["volume_level"] = data["volume_level"]
+        elif (service == "volume_mute" and set(data) == {"is_volume_muted"}
+              and type(data["is_volume_muted"]) is bool):
+            payload["is_volume_muted"] = data["is_volume_muted"]
+        elif (service == "media_seek" and set(data) == {"seek_position"}
+              and type(data["seek_position"]) is int and 0 <= data["seek_position"] <= 86400):
+            payload["seek_position"] = data["seek_position"]
+        elif service == "repeat_set" and set(data) == {"repeat"} and data["repeat"] in ("off", "one", "all"):
+            payload["repeat"] = data["repeat"]
+        elif service == "shuffle_set" and set(data) == {"shuffle"} and type(data["shuffle"]) is bool:
+            payload["shuffle"] = data["shuffle"]
+        else:
+            raise ValueError("播放器服务或参数不在允许范围内")
+        if not isinstance(self._request("services/media_player/" + service, payload), list):
+            raise HomeAssistantError("HA 播放器操作结果未知，请先核对状态")
 
     def states(self, ids: list[str]) -> dict[str, dict]:
         """Read one consistent snapshot; return only explicitly requested entities."""

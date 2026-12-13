@@ -162,7 +162,8 @@ class RecentTests(unittest.TestCase):
             self.assertEqual(main(["init", "--openai-voice"]), 0)
         cfg = load(self.folder)
         self.assertTrue(cfg.voice and cfg.short_voice.enabled)
-        self.assertFalse(cfg.context or cfg.songloft.enabled)
+        self.assertTrue(cfg.context)
+        self.assertFalse(cfg.media.enabled or cfg.songloft.enabled)
         path = self.folder / "config.toml"
         for extra in ['context = "true"', "[songloft]\nenabled=true",
                       '[songloft]\nurl="https://u@library.example.org"',
@@ -171,6 +172,13 @@ class RecentTests(unittest.TestCase):
             path.write_text('url="http://localhost"\n' + extra, encoding="utf-8")
             with self.assertRaises(ValueError):
                 load(self.folder)
+
+    def test_independent_explicit_commands_still_learn_in_context(self):
+        self.ask("谢谢", THANKS)
+        self.assertTrue(self.ask("阅读灯开着吗", QUERY).learned)
+        self.assertFalse(self.ask("阅读灯开着吗", QUERY).hit)
+        self.assertEqual(self.sent[-1]["learned"], dict(actions=QUERY["actions"]))
+        self.assertEqual(len(self.sent), 3)
 
     def test_doctor_checks_separate_token_and_allowed_hosts(self):
         with patch.dict(os.environ, {"HA_SMART_SONGLOFT_TOKEN": ""}), redirect_stdout(io.StringIO()) as out:

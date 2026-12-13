@@ -6,7 +6,7 @@ senders = []  # 例如 ["telegram:123456789"]，仅私聊
 prefix = "家居"  # 专用机器人可设为 ""。届时未命中词库的普通消息也会发往解析模型。
 dry_run = true
 learn = true
-context = false # 启用后每条指令都让模型参考本插件在同一私聊中处理的最近三轮问答
+context = true  # 每条指令会把同一私聊线程最近三轮插件问答发给模型。设为 false 恢复词库命中免解析。
 voice = false  # 仅在明确启用且网关支持可信会话标识时接收单条语音转写。
 refresh_hours = 24
 
@@ -45,3 +45,15 @@ device_id = ""     # 绑定单个小爱音箱 Play L05B
 online = false     # 本地和库内远程歌曲未命中后才允许查询 Starlight
 media_hosts = []   # 允许的在线 MP3 直链域名，例如 ["audio.example.org"]
 timeout = 8        # 单次网络操作超时，单位为秒
+
+# 播放控制须单独授权。启用后仅控制下列播放器及已启用的 Songloft 绑定音箱。
+[media]
+enabled = false
+speaker_names = ["小爱音箱", "小爱"]
+# 如果小爱也出现在 HA，填写同一台音箱的实体编号并在下方列出它。静音需要此关联。
+speaker_entity = ""
+
+[media.players]
+# 第一个名称用于回复。不要加入同一台设备的重复实体或编组播放器。
+# "media_player.study" = ["书房电视", "电视"]
+# "media_player.speaker" = ["书房音箱", "音箱"]

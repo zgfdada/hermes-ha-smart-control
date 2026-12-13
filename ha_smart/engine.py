@@ -4,6 +4,7 @@ import time
 from dataclasses import asdict, dataclass
 
 from .dialog import Snapshot, follow_up
+from . import media
 from .plan import PlanError, bind, execute
 from .songloft import SongHint, music_request, run_song
 from .store import digest, learnable
@@ -53,7 +54,7 @@ def ready(db, cfg, home):
 
 
 def run(db, cfg, home, infer, text, owner, *, request_id="", cancel=None, check_config=None,
-        dialog=None, session_key="", history=None):
+        dialog=None, session_key="", history=None, players=None, voice=False):
     """Call only for an authorized principal. The CLI forces preview for every invocation."""
     def check():
         if cancel is not None and cancel.is_set():
@@ -76,6 +77,12 @@ def run(db, cfg, home, infer, text, owner, *, request_id="", cancel=None, check_
         history = None
     previous = dialog.take(thread, auth) if dialog is not None else None
     turns = history.get(thread, auth) if history is not None else None
+    playback = players.get(thread, auth) if players is not None else None
+
+    def save_song(payload):
+        if players is not None:
+            players.save(thread, auth, payload)
+
     if turns is not None:
         previous = dialog = None
     issued = False
@@ -124,7 +131,8 @@ def run(db, cfg, home, infer, text, owner, *, request_id="", cancel=None, check_
         ref = answer.pop("reference_turn", None)
         if turns is not None:
             if (type(ref) is not int or not 0 <= ref <= len(turns)
-                    or (ref and mode not in ("context", "members", "explain", "music", "music_clarify"))
+                    or (ref and mode not in ("context", "members", "explain", "music", "music_clarify",
+                                             "music_control"))
                     or (not ref and mode in ("context", "members", "explain"))):
                 raise PlanError("无法核实引用的对话，请重新说明。")
             if ref:
@@ -135,6 +143,22 @@ def run(db, cfg, home, infer, text, owner, *, request_id="", cancel=None, check_
             raise PlanError("无法核实操作。")
         if mode == "native":
             return Result("请描述要查询或控制的家居设备。", native=True)
+        if mode == "music_control":
+            if ref and not isinstance(previous, media.PlayerRef):
+                raise PlanError("请明确要控制的播放器，本次未执行。")
+            recent = None
+            for pair in turns or ():
+                anchor = history.anchor(thread, auth, pair["turn"])
+                if isinstance(anchor, media.PlayerRef):
+                    recent = anchor.key
+                    break
+            if history is not None:
+                # Retire pending choices before any write, even if its acknowledgement is lost.
+                history.discard_anchors(thread, auth, media.PlayerChoice)
+            reply, anchor = media.control(cfg, home, text, answer, prior=previous if ref else None,
+                                          recent=recent, voice=voice, check=unchanged,
+                                          playback=playback, save=save_song)
+            return finish(Result(reply), anchor)
         if mode in ("music", "music_clarify"):
             if not cfg.songloft.enabled or (ref and not isinstance(previous, SongHint)):
                 raise PlanError("请核对点歌配置并重新说明歌名。")
@@ -147,11 +171,18 @@ def run(db, cfg, home, infer, text, owner, *, request_id="", cancel=None, check_
                 # A completed or uncertain write must not become a pending song request.
                 nonlocal hint
                 hint = None
+                save_song(None)
                 if history is not None:
                     history.discard_anchors(thread, auth, SongHint)
+                    history.discard_anchors(thread, auth, media.PlayerChoice)
+
+            def played(payload):
+                nonlocal hint
+                save_song(payload)
+                hint = media.PlayerRef(media.SPEAKER, "play")
 
             reply = run_song(cfg.songloft, answer, dry_run=cfg.dry_run, check=unchanged,
-                             on_submit=submitted)
+                             on_submit=submitted, on_play=played)
             return finish(Result(reply), hint)
         if mode == "clarify":
             return finish(Result("请说明具体房间、设备和操作，本次未执行。"))
@@ -174,12 +205,24 @@ def run(db, cfg, home, infer, text, owner, *, request_id="", cancel=None, check_
             intent = {"actions": answer["actions"]}
             if mode == "query" and any(step.get("op") != "query" for step in intent["actions"]):
                 raise PlanError("查询不能控制设备。")
-            remember = answer.get("remember") is True and not turns
+            remember = answer.get("remember") is True and not ref
         else:
             raise PlanError("无法核实操作。")
     else:
         intent = cached
     plan = bind(intent, rows)
+    if turns and remember:
+        # A standalone phrase can be reused only when it names each target or its area.
+        index = {row["entity_id"]: row for row in rows}
+        def mentioned(eid):
+            row = index[eid]
+            return any(term and term in text for term in
+                       [row.get("name"), row.get("area"), row.get("device"), *row.get("aliases", [])])
+        remember = all(mentioned(eid) for step in intent["actions"] for eid in step["ids"])
+    if cached and turns is not None and not ref:
+        if bind(cached, rows) != plan:
+            raise PlanError("指令与已学设备或动作不一致，请明确范围后重试。")
+        remember = False
     trace = {}
 
     def capture(outcome):

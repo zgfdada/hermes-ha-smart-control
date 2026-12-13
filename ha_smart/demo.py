@@ -1,9 +1,11 @@
 """Deterministic offline example. No network, profile, credentials or connected devices."""
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 from .config import Config
 from .engine import run
+from .history import History
 from .store import Store
 
 EXAMPLES = ("关掉书房的灯，再打开玄关灯", "书房熄灯，玄关点亮", "玄关灯开着吗")
@@ -56,9 +58,22 @@ def demo():
     with tempfile.TemporaryDirectory(prefix="ha-smart-demo-") as directory:
         db = Store(Path(directory) / "index.sqlite3")
         print("离线演示 · 虚拟家庭与模拟模型")
-        for text in [EXAMPLES[0], EXAMPLES[0], EXAMPLES[1], EXAMPLES[2]]:
-            if text == EXAMPLES[0]:
-                home.reset()
-            result = run(db, cfg, home, interpret, text, "demo")
-            print(f"{text} → {result.reply} 模拟解析 {int(not result.hit)} 次，学习 {result.learned}")
-        print(db.stats())
+        for enabled in (True, False):
+            print("context =", str(enabled).lower())
+            history = History()
+            for text in [EXAMPLES[0], EXAMPLES[0], EXAMPLES[1], EXAMPLES[2]]:
+                if text == EXAMPLES[0]:
+                    home.reset()
+                calls = []
+
+                def infer(sentence, rows, **data):
+                    calls.append(len(data.get("history", [])))
+                    result = interpret(sentence, rows)
+                    if "history" in data:
+                        result["reference_turn"] = 0
+                    return result
+
+                result = run(db, replace(cfg, context=enabled), home, infer, text, f"demo-{enabled}",
+                             session_key="demo", history=history)
+                print(f"{text} → {result.reply} 模拟解析 {len(calls)} 次，历史 {sum(calls)} 轮，"
+                      f"学习 {result.learned}")

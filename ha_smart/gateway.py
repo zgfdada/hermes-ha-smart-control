@@ -14,6 +14,7 @@ from .dialog import Dialog
 from .engine import run
 from .ha import HomeAssistant
 from .history import History
+from .media import PlayerSessions, directory as player_directory
 from .model import Model
 from .plan import PlanError
 from .store import Store, digest
@@ -21,6 +22,7 @@ from .store import Store, digest
 _gate = threading.Lock()
 _dialog = Dialog()
 _history = History()
+_players = PlayerSessions()
 _pending = {}
 _pending_lock = threading.Lock()
 _audio = re.compile(r'"([^"\r\n]+)"\r?\n\[User sent audio: [^\]\r\n]+\]')
@@ -43,6 +45,8 @@ def services(directory, cfg: Config):
     ha = HomeAssistant(cfg.url, token, timeout=cfg.timeouts.ha)
 
     def infer(text, rows, **kwargs):
+        if cfg.media.enabled:
+            kwargs["players"] = sorted({n for group in player_directory(cfg).values() for n in group})
         return Model(cfg.base_url, key, cfg.model, timeout=cfg.timeouts.model,
                      connect_timeout=cfg.timeouts.connect)(text, rows, music=cfg.songloft.enabled, **kwargs)
     return ha, infer
@@ -52,7 +56,7 @@ def _handled(reply):
     return {"action": "handled", "reply": reply}
 
 
-def _process(directory, cfg, text, owner, request_id, cancel, session_key):
+def _process(directory, cfg, text, owner, request_id, cancel, session_key, voice=False):
     if not _gate.acquire(blocking=False):
         return _handled("正在处理其他家居请求，本次未执行。")
     try:
@@ -66,7 +70,8 @@ def _process(directory, cfg, text, owner, request_id, cancel, session_key):
             session = digest([str(directory), session_key]) if session_key else ""
             result = run(Store(directory / "index.sqlite3"), cfg, ha, infer, text, owner,
                          request_id=request_id, cancel=cancel, check_config=check_config,
-                         dialog=_dialog, session_key=session, history=_history)
+                         dialog=_dialog, session_key=session, history=_history, players=_players,
+                         voice=voice)
             if result.native and not cfg.prefix:
                 return None
             log.info("HA Smart Control hit=%s learned=%s preview=%s",
@@ -140,7 +145,7 @@ def transcript(*, user_message="", platform="", parent_session_id="", **kwargs):
 
     def worker():
         try:
-            completed.set_result(_process(directory, cfg, query, owner, mid, cancel, session_key))
+            completed.set_result(_process(directory, cfg, query, owner, mid, cancel, session_key, voice=True))
         except Exception:
             completed.set_result(_handled("未能核实结果，请先检查设备状态。"))
 

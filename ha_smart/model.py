@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 from .config import Timeouts
+from .media import valid as valid_control
 
 
 class ModelError(RuntimeError):
@@ -191,7 +192,22 @@ _MUSIC = """
 """.strip()
 
 
-def _parse(raw, entities, *, turns=None, music=False):
+_PLAYERS = """
+players 是获准的播放器名称列表。仅支持用户明确要求的单个播放操作，否定、定时、假设和混合指令选 clarify。
+返回 {"mode":"music_control","action":"pause","target":"","value":null,"actions":[],"remember":false}。
+target 只填用户明确说出的 players 中的名字。未指定填空串，由程序按会话和实时状态选择。没有该设备选 clarify。
+若有 history，附 reference_turn。追问已点播的歌曲、延续控制或更正音量时引用相关轮号，独立请求填 0。
+仅在用户明确回答上一轮播放器选择问题时沿用原动作和参数。不能从旧消息重复执行操作。
+action 允许 pause 暂停、resume 继续、stop 停止、next 下一首、previous 上一首、current 当前曲目、status 状态、
+volume 查询音量、mute 静音、unmute 解除、restart 从头播放、repeat_one 单曲循环、repeat_all 列表循环、
+shuffle 随机、sequence 顺序、single 单曲播放。以上 value 填 null。
+volume_set 的 value 为 0 至 100 的整数，百分之五是 5，百分之五十是 50。未说完数字用 volume_missing，value 填 null。
+单独回复百分数必须引用相关音量指令，纠正时用最后确认的数值。volume_up、volume_down 表示增减的百分点。
+forward 快进、backward 快退、seek 跳到指定时间，value 单位为秒，最大 14400。相对调整未指定步长填 null。
+""".strip()
+
+
+def _parse(raw, entities, *, turns=None, music=False, players=None):
     response = json.loads(raw, object_pairs_hook=_unique)
     _require(response["status"] == "completed" and response.get("error") is None)
     _require(response.get("incomplete_details") is None)
@@ -209,9 +225,13 @@ def _parse(raw, entities, *, turns=None, music=False):
         ref = result["reference_turn"]
         _require(type(ref) is int and 0 <= ref <= turns)
         if ref:
-            _require(mode in ("context", "members", "explain", "music", "music_clarify"))
+            _require(mode in ("context", "members", "explain", "music", "music_clarify", "music_control"))
         else:
             _require(mode not in ("context", "members", "explain"))
+    if mode == "music_control":
+        _require(set(result) == keys | {"action", "target", "value"})
+        _require(valid_control({k: v for k, v in result.items() if k != "reference_turn"}, players))
+        return result
     if music and mode in ("music", "music_clarify"):
         _require(set(result) == keys | {"action", "title", "artist"})
         _require(actions == [] and result["remember"] is False)
@@ -285,7 +305,8 @@ class Model:
         self.timeout = timeout
         self.connect_timeout = connect_timeout
 
-    def __call__(self, text: str, catalog: list[dict], *, history=None, learned=None, music=False) -> dict:
+    def __call__(self, text: str, catalog: list[dict], *, history=None, learned=None,
+                 music=False, players=None) -> dict:
         try:
             _require(isinstance(text, str) and text.strip())
             guide, entities = _directory(catalog)
@@ -303,6 +324,9 @@ class Model:
                         for step in learned["actions"]]
             if music:
                 instructions.append(_MUSIC)
+            if players:
+                data["players"] = players
+                instructions.append(_PLAYERS)
             payload = {
                 "model": self.model,
                 "store": False,
@@ -317,7 +341,8 @@ class Model:
             with opener.open(request, timeout=self.timeout) as response:
                 raw = response.read(1_048_577)
             _require(len(raw) <= 1_048_576)
-            return _parse(raw, entities, turns=None if history is None else len(history), music=music)
+            return _parse(raw, entities, turns=None if history is None else len(history),
+                          music=music, players=players)
         except Exception:
             # HTTP errors and decoding failures can include the private request.
             raise ModelError("模型请求失败或返回的操作无法核实。") from None

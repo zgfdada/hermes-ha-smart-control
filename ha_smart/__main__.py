@@ -39,6 +39,13 @@ def doctor(directory, cfg):
     }
     t = cfg.timeouts
     print("最近三轮上下文", "开启" if cfg.context else "关闭")
+    if cfg.media.enabled:
+        print("播放控制 开启，HA 播放器", len(cfg.media.players),
+              "Songloft 音箱", "已纳入" if cfg.songloft.enabled else "未纳入")
+        if cfg.songloft.enabled and not cfg.media.speaker_entity:
+            print("没有关联音箱的 HA 实体，不能通过 HA 对该音箱静音。")
+    else:
+        print("播放控制 关闭")
     print("Songloft 点歌", "关闭" if not cfg.songloft.enabled else
           "本地优先，允许在线搜索" if cfg.songloft.online else "仅使用库内歌曲（含已入库远程歌曲）")
     if cfg.songloft.enabled:
@@ -91,6 +98,7 @@ def main(args=None):
                         raise ValueError("语音预设模板不匹配")
                     sample = sample.replace(switch, switch.removesuffix("false") + "true")
             _create(directory / "config.toml", sample.encode("utf-8"))
+            print("已预设三轮上下文。启用插件后最近问答会传给解析模型，可在配置中设 context = false 关闭。")
             if opts.openai_voice:
                 print("已预设家居语音与当前网关的短语音策略，保留预演。请核对现有 OpenAI 转写配置并运行 doctor。")
             return 0

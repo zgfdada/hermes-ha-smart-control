@@ -29,6 +29,9 @@ class CLITest(unittest.TestCase):
         code, output = self.invoke("demo")
         self.assertEqual(code, 0)
         self.assertIn("模拟解析 0 次", output)
+        self.assertIn("context = true", output)
+        self.assertIn("context = false", output)
+        self.assertIn("历史 3 轮", output)
         self.assertFalse(self.directory.exists())
 
     def test_init_preserves_changes(self):
