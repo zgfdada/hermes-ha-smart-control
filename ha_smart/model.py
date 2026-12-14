@@ -251,7 +251,33 @@ def _parse(raw, entities, *, turns=None, music=False, players=None):
     part, = message["content"]
     _require(part["type"] == "output_text")
     result = json.loads(part["text"], object_pairs_hook=_unique)
+    return _validate_result(result, entities, turns, music, players)
+
+
+def _validate_result(result, entities, turns, music, players):
     mode, actions = result["mode"], result["actions"]
+    if mode == "combined":
+        keys = {"mode", "actions", "remember", "steps", "dependencies"}
+        if turns is not None:
+            keys.add("reference_turn")
+            _require(type(result["reference_turn"]) is int and result["reference_turn"] == 0)
+        _require(set(result) == keys and actions == [] and result["remember"] is False)
+        steps = result["steps"]
+        _require(isinstance(steps, list) and len(steps) >= 2)
+        _require(isinstance(result["dependencies"], list))
+        for link in result["dependencies"]:
+            _require(isinstance(link, list) and len(link) == 3)
+            a, b, rule = link
+            _require(type(a) is int and type(b) is int and 1 <= a < b <= len(steps)
+                     and rule in ("after", "success"))
+        for step in steps:
+            _require(step["mode"] in ("control", "query", "music_control", "music"))
+            _require(step["remember"] is False)
+            if step["mode"] == "music":
+                _require(music and step["action"] == "play")
+            _validate_result(step, entities, None, music, players)
+        _require(any(s["mode"].startswith("music") for s in steps))
+        return result
     keys = {"mode", "actions", "remember"}
     if turns is not None:
         keys.add("reference_turn")
@@ -322,6 +348,17 @@ def _parse(raw, entities, *, turns=None, music=False, players=None):
     return result
 
 
+_COMBINED = """
+复合指令按此规则处理，覆盖上面单项的混合限制。明确要求立即执行多项操作且包含音乐时，
+返回 mode=combined，actions=[]，remember=false，steps 为按原文顺序排列的单项对象，
+仅限可用的 control、query、music 的 play、music_control，各项 remember=false，无 reference_turn。
+若要求引用编号，只在顶层写 reference_turn=0。依赖关系由你根据本句判断，必须给出 dependencies。
+没有明确顺序时 dependencies=[]，如“关闭所有的灯和音乐”分为全屋关灯和 stop 两项。
+“先…然后…”写 [[1,2,"after"]]，明确要求成功再做写 [[1,2,"success"]]。编号从 1 开始。
+不得添加未要求的步骤。范围、曲名或指代不清、转述、假设、否定、定时或外部条件仍选 clarify。
+""".strip()
+
+
 class Model:
     """Pass an API root including the version, e.g. https://api.openai.com/v1."""
 
@@ -369,6 +406,8 @@ class Model:
             if players:
                 data["players"] = players
                 instructions.append(_PLAYERS)
+            if music or players:
+                instructions.append(_COMBINED)
             payload = {
                 "model": self.model,
                 "store": False,

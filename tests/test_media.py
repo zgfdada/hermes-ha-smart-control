@@ -62,6 +62,49 @@ class TestPlayers(unittest.TestCase):
         return engine.run(self.db, self.cfg, self.home, infer, text, owner, session_key=session,
                           history=self.history, players=self.book, **kw)
 
+    def mixed(self, links, op="stop"):
+        from ha_smart.model import _validate_result
+        audio = command(op)
+        del audio["reference_turn"]
+        action = dict(op="off", ids=["e1"], number=None, background=[])
+        steps = [dict(mode="control", actions=[action], remember=False), audio]
+        obj = dict(mode="combined", actions=[], remember=False, reference_turn=0,
+                   steps=steps, dependencies=links)
+        return _validate_result(obj, {"e1": "light.reading"}, 0, False, ["电视", "音箱"])
+
+    def test_combined_parallel(self):
+        from threading import Barrier
+        barrier = Barrier(2)
+        def together(method):
+            def call(*args):
+                barrier.wait(timeout=3)
+                method(*args)
+            return call
+        self.home.service = together(self.home.service)
+        self.home.player_service = together(self.home.player_service)
+        self.ask("关闭阅读灯和音乐", self.mixed([]))
+        self.assertEqual(len(self.home.writes), 2)
+        self.assertEqual(len(self.inputs), 1)
+        self.assertEqual(self.db.stats()["phrases"], 0)
+
+    def test_combined_offline(self):
+        self.home.values["light.reading"] = "unavailable"
+        self.ask("关闭阅读灯和音乐", self.mixed([]))
+        self.assertEqual(self.home.writes, [(BOX, "media_stop", {})])
+        self.home.writes.clear()
+        result = self.ask("阅读灯关好才停音乐", self.mixed([[1, 2, "success"]]))
+        self.assertIn("已中断", result.reply)
+        self.assertFalse(self.home.writes)
+
+    def test_compound_validation(self):
+        with self.assertRaises(ValueError):
+            self.mixed([[2, 1, "after"]])
+        with self.assertRaises(ValueError):
+            self.mixed([], "invalid")
+        self.cfg = replace(self.cfg, dry_run=True)
+        self.ask("关闭阅读灯和音乐", self.mixed([]))
+        self.assertFalse(self.home.writes)
+
     def test_select_live_and_explicit_targets_and_no_learning(self):
         self.ask("暂停", command("pause"))
         self.ask("继续播放书房电视", command("resume", target="电视"))

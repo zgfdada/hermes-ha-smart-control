@@ -11,7 +11,7 @@ import unicodedata
 from dataclasses import dataclass
 from urllib.parse import urlencode, urlsplit
 
-from .plan import PlanError
+from .plan import Accepted, PlanError
 
 
 class _Unavailable(Exception):
@@ -443,7 +443,7 @@ def run_song(settings, intent, *, dry_run, check, on_submit=None, on_play=None):
         direct = _dispatch(api, settings, payload)
         if on_play:
             on_play(dict(direct=direct, song_id=payload.get("song_id"), artist=artist if not title else ""))
-        return f"已提交播放{label}。"
+        return Accepted(f"已提交播放{label}。")
     except PlanError:
         raise
     except _Ambiguous:
@@ -562,11 +562,11 @@ def _catalog_skip(api, target, current, action, on_play):
     _standalone(api, target, song, song["id"])
     if on_play:
         on_play(dict(direct=False, song_id=song["id"], artist=""))
-    return f"已提交音箱{_TRANSPORT[action]}请求。"
+    return Accepted(f"已提交音箱{_TRANSPORT[action]}请求。")
 
 
 def _transport(api, target, queue, action, playback, on_play):
-    accepted = f"已提交音箱{_TRANSPORT[action]}请求。"
+    accepted = Accepted(f"已提交音箱{_TRANSPORT[action]}请求。")
     if _starlight(api) and action in ("next", "previous"):
         pid = queue["playlist_id"]
         _require(type(pid) is int and pid >= 0)
@@ -625,7 +625,7 @@ def _seek(api, target, queue, action, value):
         return "指定进度超出歌曲可跳转范围，本次未操作。"
     result = api("miot/player/seek", dict(target, position=value), write=True)
     _require(type(result["position"]) in (int, float) and result["position"] == value)
-    return f"已提交跳转到第 {value} 秒的请求。"
+    return Accepted(f"已提交跳转到第 {value} 秒的请求。")
 
 
 def control_speaker(settings, action, value, *, dry_run, check, playback=None, on_play=None,
@@ -666,7 +666,7 @@ def control_speaker(settings, action, value, *, dry_run, check, playback=None, o
                 value = max(0, min(100, _volume(status) + (value if action == "volume_up" else -value)))
             result = api("miot/mina/volume", dict(target, volume=value), write=True)
             _require(result["message"] == "success")
-            return f"已提交音箱音量设置，目标 {value}%。"
+            return Accepted(f"已提交音箱音量设置，目标 {value}%。")
 
         playback = playback or {}
         queue = None
@@ -693,7 +693,7 @@ def control_speaker(settings, action, value, *, dry_run, check, playback=None, o
                 mode = "once"
             result = api("miot/player/mode", dict(target, play_mode=mode), write=True)
             _require(result["play_mode"] == mode)
-            return f"已提交音箱{label}请求。"
+            return Accepted(f"已提交音箱{label}请求。")
         return _seek(api, target, queue, action, value)
     except PlanError:
         raise

@@ -5,6 +5,10 @@ import time
 from copy import deepcopy
 
 
+class Accepted(str):
+    """The controller acknowledged a request. This does not prove audible playback."""
+
+
 class PlanError(ValueError):
     """The instruction could not be verified or completed."""
 

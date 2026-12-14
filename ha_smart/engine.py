@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass
 
 from .dialog import Snapshot, follow_up
 from . import media
-from .plan import PlanError, bind, execute
+from .plan import Accepted, PlanError, bind, execute
 from .songloft import SongHint, music_request, run_song
 from .songloft_queue import QueuePort
 from .smart_queue import direction
@@ -153,6 +153,99 @@ def run(db, cfg, home, infer, text, owner, *, request_id="", cancel=None, check_
             raise PlanError("无法核实操作。")
         if mode == "native":
             return Result("请描述要查询或控制的家居设备。", native=True)
+        if mode == "combined":
+            from concurrent.futures import ThreadPoolExecutor
+            from contextvars import copy_context
+
+            if cached or ref:
+                raise PlanError("请重新说明具体设备和动作。")
+            steps = answer["steps"]
+            wait_for = [set() for _ in steps]
+            for a, b, rule in answer["dependencies"]:
+                if not (type(a) is int and type(b) is int and 1 <= a < b <= len(steps)
+                        and rule in ("after", "success")):
+                    raise PlanError("无法核实操作顺序。")
+                wait_for[b-1].add(a-1)
+            plans = {}
+            names = [name for group in media.directory(cfg).values() for name in group]
+            for i, step in enumerate(steps):
+                kind = step["mode"]
+                if kind in ("query", "control"):
+                    plans[i] = bind({"actions": step["actions"]}, rows)
+                    if kind == "query" and any(s["op"] != "query" for s in plans[i]):
+                        raise PlanError("查询不能控制设备。")
+                elif kind == "music" and cfg.songloft.enabled and step["action"] == "play":
+                    music_request(text, step, None)
+                elif kind == "music_control" and cfg.media.enabled and media.valid(step, names):
+                    if step["target"] and media._norm(step["target"]) not in media._norm(text):
+                        raise PlanError("请明确指定播放器。")
+                else:
+                    raise PlanError("请核对音乐权限和操作。")
+
+            def perform(i):
+                step = steps[i]
+                try:
+                    unchanged()
+                    if i in plans:
+                        reply = execute(plans[i], checked, dry_run=cfg.dry_run)
+                        return reply, verified, None
+                    if step["mode"] == "music":
+                        played = []
+                        def submit():
+                            if smart:
+                                smart.interrupt("play")
+                            save_song(None)
+                        def remember_song(song):
+                            save_song(song)
+                            played.append(song)
+                        reply = run_song(cfg.songloft, step, dry_run=cfg.dry_run, check=unchanged,
+                                         on_submit=submit, on_play=remember_song)
+                        anchor = media.PlayerRef(media.SPEAKER, "play") if played else None
+                        return reply, bool(played), anchor
+                    reply, anchor = media.control(
+                        cfg, home, text, step, prior=None, recent=recent, voice=voice, check=unchanged,
+                        playback=players.get(thread, auth) if players else playback, save=save_song,
+                        smart=smart, queue_owner=queue_owner, port_factory=QueuePort)
+                    return reply, isinstance(reply, Accepted), anchor
+                except Exception:
+                    label = "家居" if i in plans else "音乐"
+                    return label + "操作未确认，请核对状态。", False, None
+
+            recent = None
+            for pair in turns or ():
+                prior = history.anchor(thread, auth, pair["turn"])
+                if isinstance(prior, media.PlayerRef) and prior.key:
+                    recent = prior.key
+                    break
+            if history is not None:
+                history.discard_anchors(thread, auth, media.PlayerChoice)
+                history.discard_anchors(thread, auth, SongHint)
+            done = {}
+            pending = set(range(len(steps)))
+            last = None
+            with ThreadPoolExecutor(max_workers=1) as ha:
+                while pending:
+                    check()
+                    ready_steps = [i for i in sorted(pending) if wait_for[i] <= done.keys()]
+                    if not ready_steps:
+                        raise PlanError("无法核实操作顺序。")
+                    # This hook cannot open an interactive dialog. Never assume consent.
+                    if any(not done[j][1] for i in ready_steps for j in wait_for[i]):
+                        break
+                    jobs = {i: ha.submit(copy_context().run, perform, i) for i in ready_steps if i in plans}
+                    for i in ready_steps:
+                        if i not in plans:
+                            done[i] = perform(i)
+                            last = done[i][2]
+                            if isinstance(last, media.PlayerRef) and last.key:
+                                recent = last.key
+                    for i, job in jobs.items():
+                        done[i] = job.result()
+                    pending.difference_update(ready_steps)
+            reply = " ".join(done[i][0] for i in sorted(done))
+            if pending:
+                reply += " 前置操作未确认，剩余操作已中断。需要继续请单独发送剩余指令。"
+            return finish(Result(reply), last)
         if mode == "music_queue":
             if not cfg.songloft.enabled or not cfg.media.enabled:
                 return finish(Result("智能队列需要同时启用 Songloft 和媒体控制。"))

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from .ha import HomeAssistantError
 from .ha_media import HA_OPS, control_home
-from .plan import PlanError
+from .plan import Accepted, PlanError
 from .songloft import control_speaker, speaker_state
 
 
@@ -271,4 +271,6 @@ def control(cfg, home, text, request, *, prior, recent, voice, check, playback, 
         result = control_home(home, linked if key == SPEAKER else key, label,
                               physical if key == SPEAKER else live[key], action, value,
                               dry_run=cfg.dry_run, check=check)
+        if not cfg.dry_run:
+            result = Accepted(result)
     return result, anchor
