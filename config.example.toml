@@ -39,9 +39,10 @@ min_remaining = 1.5 # 扣除间隔后剩余时间须大于此值
 # 请先阅读 docs/songloft.md 并保持 dry_run = true 进行查歌预演。
 [songloft]
 enabled = false
+speaker_plugin = "starlight"  # 仅装 Starlight 即可。旧配置省略此项时使用 "miot"
 url = ""           # Songloft 根地址，优先使用 HTTPS
-account_id = ""    # MIoT 插件内的账号标识
-device_id = ""     # 绑定单个小爱音箱 Play L05B
+account_id = ""    # 所选插件中的账号标识
+device_id = ""     # 绑定一台独立、在线且受管的小爱音箱 Play L05B
 online = false     # 本地和库内远程歌曲未命中后才允许查询 Starlight
 media_hosts = []   # 允许的在线 MP3 直链域名，例如 ["audio.example.org"]
 timeout = 8        # 单次网络操作超时，单位为秒

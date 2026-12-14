@@ -65,6 +65,7 @@ class Songloft:
     online: bool = False
     media_hosts: tuple[str, ...] = ()
     timeout: float = 8
+    speaker_plugin: str = "miot"
 
 
 def _songloft(values):
@@ -78,6 +79,8 @@ def _songloft(values):
     ):
         raise ValueError("请使用完整的小写音频域名，不能使用通配符")
     settings = Songloft(**{**values, "media_hosts": tuple(hosts)})
+    if settings.speaker_plugin not in ("miot", "starlight"):
+        raise ValueError("Songloft 音箱插件仅支持 miot 或 starlight")
     if type(settings.enabled) is not bool or type(settings.online) is not bool:
         raise ValueError("Songloft 开关必须使用布尔值")
     if type(settings.timeout) not in (int, float) or not 0 < settings.timeout <= 60:

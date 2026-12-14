@@ -51,6 +51,8 @@
 - `smart_queue.py` 管理进度、取消和切歌，`queue_store.py` 负责独立的 `music-queue.sqlite3`，`songloft_queue.py` 按需解析和复核一次性投放请求。前台操作与自动投放共用网关锁，预取不占有设备锁。投放结果未确认时结束队列，不重试。
 
 - `[media]` 控制播放权限，`[songloft]` 控制查歌和点歌权限。`[media.players]` 按 `media_player` 实体 ID 映射到别名列表，与灯光和温控的范围分开。两项都启用时可控制 Songloft 绑定音箱。用 `speaker_entity` 关联名单中的同一台 HA 播放器，避免重复选择，静音通过 HA 处理。
+- `[songloft].speaker_plugin` 省略时使用 `miot` 的虚拟全曲库。选 `starlight` 后直接分页读取 `GET /api/v1/songs`，校验偏移、总数和曲目 ID。缺页、重复或总数变化时终止本次查询，避免误判为本地未命中。
+- Starlight 的接口前缀为 `/api/v1/jsplugin/starlight/api/`。库内单曲由 `songloft/player/song` 接收主库原始 `song` 和 `play_mode = "once"`。外部音频验证后交给 `miot/mina/play-url`。暂停、继续、停止使用 `miot/mina/pause`、`resume`、`stop` 三个定向操作。核对绑定和编组信息后只向指定音箱写入一次。超时不切换插件重发。
 - 播放控制使用 `music_control`，提供 `action`、`target`、`value`，并要求 `actions=[]`、`remember=false`。`players` 只传授权名称，`target` 填点名的播放器名称或空字符串。执行器核对本句点名的设备、同一私聊线程的引用和实时状态。有歧义时先询问，不能把未授权或离线目标换成其他设备。HA 写入前核对独立播放器、能力位和参数。一次请求最多向一台播放器提交一次操作。
 - `volume_set` 使用 0 到 100 之间的整数。纠正音量时核对最后明确说出的数值。语音首次识别为 50% 时返回确认提示，用户需明确回复 5% 或 50%。引用的播放目标和待确认数值只在当前线程使用。
 - 只有启用 `[songloft]` 才允许 `music` 与 `music_clarify`，要求 `action` 为 `search` 或 `play`，`title` 和 `artist` 为原话或被引用点歌中的字段，`actions=[]` 且 `remember=false`。不接受模型传入的地址、令牌、设备或平台。预演和搜索只读取曲目。实际投放前再次校验配置、取消状态和设备，写入不重试。详见 [播放器和点歌指南](docs/songloft.md)。

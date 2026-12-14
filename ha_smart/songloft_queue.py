@@ -15,7 +15,10 @@ def _digest(*parts):
 
 
 def _device(settings):
-    return _digest(settings.url.rstrip("/"), settings.account_id, settings.device_id)
+    parts = (settings.url.rstrip("/"), settings.account_id, settings.device_id)
+    # Preserve pre-upgrade MIoT queues. A provider change invalidates prepared songs.
+    plugin = getattr(settings, "speaker_plugin", "miot")
+    return _digest(*parts) if plugin == "miot" else _digest(*parts, plugin)
 
 
 def _identity(data):

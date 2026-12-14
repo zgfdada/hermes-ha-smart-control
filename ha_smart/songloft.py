@@ -98,7 +98,35 @@ def _managed(row):
             and (not link or link.partition("?")[0] == f"/api/v1/songs/{row['id']}/play"))
 
 
+def _starlight(api):
+    return getattr(getattr(api, "settings", None), "speaker_plugin", "miot") == "starlight"
+
+
+def _pages(api, key):
+    """Only a complete catalog can establish that a song is missing."""
+    _require(key in ("songs", "playlists"))
+    rows, seen, total = [], set(), None
+    while total is None or len(rows) < total:
+        offset = len(rows)
+        page = api(f"{key}?limit=1000&offset={offset}")
+        batch, size = page[key], page["total"]
+        _require(type(size) is int and size >= 0 and (total is None or size == total)
+                 and type(page["offset"]) is int and page["offset"] == offset
+                 and isinstance(batch, list) and (batch or size == 0)
+                 and len(batch) <= 1000 and offset + len(batch) <= size)
+        total = size
+        for row in batch:
+            ident = row["id"]
+            _require(type(ident) is int and ident > 0 and ident not in seen)
+            seen.add(ident)
+            rows.append(row)
+    return rows
+
+
 def _catalog(api):
+    if _starlight(api):
+        # Zero is the standalone-player marker. Never submit it as a playlist ID.
+        return 0, _pages(api, "songs")
     lists = [p for p in api("miot/playlists") if p.get("is_virtual") is True]
     _require(len(lists) == 1)
     pid = lists[0]["id"]
@@ -114,25 +142,34 @@ def _library(api, title, artist):
         song = _pick((s for s in rows if s.get("type") == kind and _managed(s)), title, artist)
         if song:
             _require(sum(row.get("id") == song["id"] for row in rows) == 1)
+            if pid == 0:
+                return song, dict(song_id=song["id"], song=song)
             return song, dict(song_id=song["id"], playlist_id=pid,
                               start_index=rows.index(song), play_mode="singlePlay")
     return None, None
 
 
 def _target(api, settings):
-    matches = [d for account in api("miot/mina/devices")
-               if str(account["account_id"]) == settings.account_id
-               for d in account["devices"]
+    accounts = [account for account in api("miot/mina/devices")
+                if str(account["account_id"]) == settings.account_id]
+    matches = [d for account in accounts for d in account["devices"]
                if d.get("deviceID", d.get("device_id")) == settings.device_id]
     _require(len(matches) == 1 and matches[0].get("managed") is True
              and matches[0].get("hardware") == "L05B" and matches[0].get("presence") == "online")
+    target = dict(account_id=settings.account_id, device_id=settings.device_id)
+    if _starlight(api):
+        # Starlight exposes individual devices, without the separate MIoT groups API.
+        group_keys = ("group_id", "groupId", "is_group", "isGroup", "members", "group_members")
+        _require(len(accounts) == 1 and not any(record.get(key) for record in
+                 (accounts[0], matches[0]) for key in group_keys))
+        return target
     groups = api("miot/groups")
     _require(isinstance(groups, list))
     for group in groups:
         members = group["members"]
         _require(isinstance(members, list) and all(isinstance(v, str) for v in members)
                  and settings.device_id not in members)
-    return dict(account_id=settings.account_id, device_id=settings.device_id)
+    return target
 
 
 def _mp3(sample, size, duration, after_tag=None):
@@ -307,7 +344,12 @@ class _API:
         try:
             data = json.dumps(body).encode() if body is not None else None
             media = path.startswith("media-players")
-            endpoint = ("/api/v1/" if media else "/api/v1/jsplugin/") + path
+            catalog = path.startswith(("songs?", "playlists?"))
+            if catalog:
+                _require(_starlight(self) and body is None and not write)
+            if _starlight(self) and path.startswith(("miot/mina/", "miot/player/")):
+                path = "starlight/api/" + path
+            endpoint = ("/api/v1/" if media or catalog else "/api/v1/jsplugin/") + path
             self.check()
             if write:
                 _require(self.writable and body is not None and not self.submitted)
@@ -324,7 +366,7 @@ class _API:
             raw = res.read(16 * 1024 * 1024 + 1)
             _require(len(raw) <= 16 * 1024 * 1024)
             reply = json.loads(raw)
-            if media:
+            if media or catalog:
                 return reply
             if path == "starlight/api/music/url" and reply.get("url"):
                 return reply
@@ -334,9 +376,21 @@ class _API:
             conn.close()
 
 
+def _standalone(api, target, song, expected_id):
+    _require(_starlight(api) and _managed(song) and song["id"] == expected_id
+             and song.get("type") in ("local", "remote"))
+    result = api("starlight/api/songloft/player/song",
+                 dict(target, song=song, play_mode="once"), write=True)
+    actual = result["current_song"]["id"]
+    _require(type(actual) is int and actual == expected_id)
+
+
 def _dispatch(api, settings, payload):
     target = _target(api, settings)
     direct = "url" in payload
+    if _starlight(api) and not direct:
+        _standalone(api, target, payload["song"], payload["song_id"])
+        return False
     endpoint = "miot/mina/play-url" if direct else "miot/player/play"
     result = api(endpoint, dict(target, **payload), write=True)
     if direct:
@@ -482,6 +536,9 @@ def _artist_track(api, target, queue, playback, direction):
     offset = 1 if direction == "next" else -1
     titles = list(choices)
     index, song_id = choices[titles[(titles.index(ids[current]) + offset) % len(titles)]]
+    if pid == 0:
+        _standalone(api, target, rows[index], song_id)
+        return dict(direct=False, song_id=song_id, artist=artist)
     result = api("miot/player/play", dict(target, playlist_id=pid, song_id=song_id,
                                          start_index=index, play_mode="singlePlay"), write=True)
     actual = result["current_song"]["id"]
@@ -489,16 +546,41 @@ def _artist_track(api, target, queue, playback, direction):
     return dict(direct=False, song_id=song_id, artist=artist)
 
 
+def _catalog_skip(api, target, current, action, on_play):
+    songs = [s for s in _pages(api, "songs")
+             if s.get("type") in ("local", "remote") and _managed(s)]
+    _require(type(current["id"]) is int and current.get("title"))
+    index, = [i for i, row in enumerate(songs) if row["id"] == current["id"]
+              and _key(row["title"]) == _key(current["title"])
+              and (not current.get("artist") or _key(row["artist"]) == _key(current["artist"]))]
+    index += 1 if action == "next" else -1
+    if index < 0:
+        return "已经是曲库第一首。"
+    if index >= len(songs):
+        return "已经是曲库最后一首。"
+    song = songs[index]
+    _standalone(api, target, song, song["id"])
+    if on_play:
+        on_play(dict(direct=False, song_id=song["id"], artist=""))
+    return f"已提交音箱{_TRANSPORT[action]}请求。"
+
+
 def _transport(api, target, queue, action, playback, on_play):
     accepted = f"已提交音箱{_TRANSPORT[action]}请求。"
+    if _starlight(api) and action in ("next", "previous"):
+        pid = queue["playlist_id"]
+        _require(type(pid) is int and pid >= 0)
+        if pid == 0 and not playback.get("artist"):
+            return _catalog_skip(api, target, queue["current_song"], action, on_play)
     if (action in ("next", "previous") and not playback.get("artist")
-            and queue.get("play_mode") in ("order", "singlePlay")):
+            and queue.get("play_mode") in ("order", "singlePlay", "once")):
         idx = queue.get("current_index")
         if type(idx) is int:
             if idx == 0 and action == "previous":
                 return "已经是歌单第一首。"
             if action == "next":
-                count, = [p["song_count"] for p in api("miot/playlists")
+                playlists = _pages(api, "playlists") if _starlight(api) else api("miot/playlists")
+                count, = [p["song_count"] for p in playlists
                           if p["id"] == queue["playlist_id"]]
                 _require(type(count) is int and 0 <= idx < count)
                 if idx == count - 1:
@@ -509,12 +591,14 @@ def _transport(api, target, queue, action, playback, on_play):
             return "本地曲库中没有这位歌手的其他歌曲。"
         if on_play:
             on_play(changed)
-    elif queue and _media_action(api, target, action):
+    elif queue and not _starlight(api) and _media_action(api, target, action):
         return accepted
     elif action in ("next", "previous"):
         result = api("miot/player/" + action, target, write=True)
         song_id = result["current_song"]["id"]
-        _require(result["state"] in ("paused", "playing") and type(song_id) is int and song_id > 0)
+        _require(type(song_id) is int and song_id > 0)
+        if not _starlight(api) or "state" in result:
+            _require(result["state"] in ("paused", "playing"))
         if on_play:
             on_play(dict(direct=False, song_id=song_id, artist=""))
     elif action == "stop" and queue:
@@ -526,6 +610,8 @@ def _transport(api, target, queue, action, playback, on_play):
 
 
 def _seek(api, target, queue, action, value):
+    if queue.get("can_seek") is False:
+        return "这首歌暂时不能调整进度。"
     duration = queue.get("duration") or queue["current_song"]["duration"]
     _require(type(duration) in (float, int) and 3 <= duration <= 86400)
     if action in ("forward", "backward"):
@@ -584,7 +670,8 @@ def control_speaker(settings, action, value, *, dry_run, check, playback=None, o
 
         playback = playback or {}
         queue = None
-        if not playback.get("direct"):
+        directional = _starlight(api) and action in ("pause", "resume", "stop")
+        if not playback.get("direct") and not directional:
             info = api("miot/player/status?" + urlencode(target))
             if info.get("current_song") and info.get("state") in ("playing", "paused"):
                 queue = info
@@ -602,6 +689,8 @@ def control_speaker(settings, action, value, *, dry_run, check, playback=None, o
             if playback.get("artist") and action not in ("repeat_one", "single"):
                 return "按歌手点歌时不切换到全库播放模式。"
             mode, label = _MODES[action]
+            if _starlight(api) and mode == "singlePlay":
+                mode = "once"
             result = api("miot/player/mode", dict(target, play_mode=mode), write=True)
             _require(result["play_mode"] == mode)
             return f"已提交音箱{label}请求。"
