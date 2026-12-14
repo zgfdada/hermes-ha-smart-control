@@ -59,6 +59,16 @@ def music_request(text, intent, previous):
             raise PlanError(invalid)
         if value and _key(value) in _key(text):
             fresh = True
+        elif (field == "title" and value and not previous and intent["mode"] == "music_clarify"
+              and intent["action"] == "play" and len(_key(value)) >= 4):
+            # Ground a model correction in the spoken text before matching the catalog.
+            raw, size = _key(text), len(_key(value))
+            heard = {raw[i:i+size] for i in range(len(raw)-size+1)
+                     if _close_title(raw[i:i+size], value)}
+            if len(heard) != 1:
+                raise PlanError(invalid)
+            intent[field] = heard.pop()
+            fresh = True
         elif value and _key(value) != _key(old):
             raise PlanError(invalid)
         elif not value:
@@ -136,10 +146,44 @@ def _catalog(api):
     return pid, rows
 
 
-def _library(api, title, artist):
+def _close_title(left, right):
+    """Allow one same-initial Chinese substitution in a long local title."""
+    from bisect import bisect_right
+    a, b = _key(left), _key(right)
+    if a == b:
+        return bool(a)
+    if len(a) < 4 or len(a) != len(b):
+        return False
+    diff = [(x, y) for x, y in zip(a, b) if x != y]
+    if len(diff) != 1:
+        return False
+    # GB2312 first-level characters are grouped by pronunciation.
+    starts = (-20319, -20284, -19776, -19219, -18711, -18527, -18240, -17923,
+              -17418, -16475, -16213, -15641, -15166, -14923, -14915, -14631,
+              -14150, -14091, -13319, -12839, -12557, -11848, -11056, -10247)
+    def initial(ch):
+        raw = ch.encode("gb2312", "ignore")
+        if len(raw) != 2:
+            return None
+        index = bisect_right(starts, int.from_bytes(raw, "big") - 65536)
+        return index if 0 < index < len(starts) else None
+    x, y = map(initial, diff[0])
+    return x is not None and x == y
+
+
+def _library(api, title, artist, *, clarify=False):
     pid, rows = _catalog(api)
+    pool = rows
+    if clarify:
+        pool = [s for s in rows if s.get("type") == "local" and _managed(s)
+                and _plain(s.get("title")) and _close_title(s["title"], title)
+                and _plain(s.get("artist") or "")
+                and (not artist or _key(artist) == _key(s.get("artist") or ""))]
+        if len(pool) != 1:
+            return None, None
+        title = pool[0]["title"]
     for kind in ("local", "remote") if title else ("local",):
-        song = _pick((s for s in rows if s.get("type") == kind and _managed(s)), title, artist)
+        song = _pick((s for s in pool if s.get("type") == kind and _managed(s)), title, artist)
         if song:
             _require(sum(row.get("id") == song["id"] for row in rows) == 1)
             if pid == 0:
@@ -406,7 +450,8 @@ def run_song(settings, intent, *, dry_run, check, on_submit=None, on_play=None):
     if not settings.enabled:
         return "未启用 Songloft 点歌。"
     if (set(intent) != {"mode", "action", "title", "artist", "actions", "remember"}
-            or intent["mode"] != "music" or intent["action"] not in ("search", "play")
+            or intent["mode"] not in ("music", "music_clarify") or intent["action"] not in ("search", "play")
+            or (intent["mode"] == "music_clarify" and (intent["action"] != "play" or not intent["title"]))
             or intent["actions"] != [] or intent["remember"] is not False
             or not all(_plain(intent[k]) for k in ("title", "artist"))
             or not (intent["title"] or intent["artist"])):
@@ -418,7 +463,10 @@ def run_song(settings, intent, *, dry_run, check, on_submit=None, on_play=None):
     failure = "Songloft 曲库暂时无法核实，本次未播放。"
     try:
         title, artist = intent["title"], intent["artist"]
-        song, payload = _library(api, title, artist)
+        clarify = intent["mode"] == "music_clarify"
+        song, payload = _library(api, title, artist, clarify=clarify)
+        if clarify and not song:
+            return "未找到唯一匹配的本地歌曲，请补充歌名或歌手。"
         if not song:
             if not title:
                 return "本地未找到这位歌手的歌曲，在线查找请提供歌名。"

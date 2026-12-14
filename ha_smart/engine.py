@@ -174,7 +174,7 @@ def run(db, cfg, home, infer, text, owner, *, request_id="", cancel=None, check_
                     plans[i] = bind({"actions": step["actions"]}, rows)
                     if kind == "query" and any(s["op"] != "query" for s in plans[i]):
                         raise PlanError("查询不能控制设备。")
-                elif kind == "music" and cfg.songloft.enabled and step["action"] == "play":
+                elif kind in ("music", "music_clarify") and cfg.songloft.enabled and step["action"] == "play":
                     music_request(text, step, None)
                 elif kind == "music_control" and cfg.media.enabled and media.valid(step, names):
                     if step["target"] and media._norm(step["target"]) not in media._norm(text):
@@ -189,7 +189,7 @@ def run(db, cfg, home, infer, text, owner, *, request_id="", cancel=None, check_
                     if i in plans:
                         reply = execute(plans[i], checked, dry_run=cfg.dry_run)
                         return reply, verified, None
-                    if step["mode"] == "music":
+                    if step["mode"] in ("music", "music_clarify"):
                         played = []
                         def submit():
                             if smart:
@@ -281,7 +281,7 @@ def run(db, cfg, home, infer, text, owner, *, request_id="", cancel=None, check_
             if not cfg.songloft.enabled or (ref and not isinstance(previous, SongHint)):
                 raise PlanError("请核对点歌配置并重新说明歌名。")
             hint = music_request(text, answer, previous if ref else None)
-            if mode == "music_clarify" or not (hint.title or hint.artist):
+            if (mode == "music_clarify" and (not hint.title or hint.action != "play" or ref)) or not (hint.title or hint.artist):
                 return finish(Result("请补充要查找或播放的歌名或歌手。"), hint)
             unchanged()
 

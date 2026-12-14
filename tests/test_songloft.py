@@ -78,6 +78,27 @@ class Songs(unittest.TestCase):
     def writes(self):
         return [v for v in self.calls if v[0] in ("miot/player/play", "miot/mina/play-url")]
 
+    def test_unique_local_correction(self):
+        self.rows = [REMOTE, dict(TRACK, title="漠河舞厅")]
+        reply = self.ask(mode="music_clarify", title="墨河舞厅", artist="")
+        self.assertIn("本地《漠河舞厅》", reply)
+        self.assertEqual(len(self.writes), 1)
+        self.assertEqual(self.writes[0][1]["song_id"], TRACK["id"])
+        self.assertFalse(any("starlight" in p for p, _ in self.calls))
+
+    def test_clarify_does_not_guess_versions_or_go_online(self):
+        self.rows = [TRACK, dict(TRACK, id=22), REMOTE]
+        self.ask(mode="music_clarify")
+        self.rows = [TRACK]
+        self.ask(mode="music_clarify", artist="另一位")
+        self.ask(mode="music_clarify", title="晚夏")
+        self.ask(mode="music_clarify", action="search")
+        self.ask(mode="music_clarify", dry_run=True)
+        self.rows = [REMOTE]
+        self.ask(mode="music_clarify")
+        self.assertFalse(self.writes)
+        self.assertFalse(any("starlight" in p for p, _ in self.calls))
+
     def test_local_before_remote_and_lossless_first(self):
         self.rows = [REMOTE, dict(TRACK, format="mp3", id=2), TRACK]
         self.assertIn("已提交", self.ask())

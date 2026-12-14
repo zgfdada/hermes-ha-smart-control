@@ -42,6 +42,16 @@ class RecentTests(unittest.TestCase):
         self.sent = []
         self.music = self.enterContext(patch("ha_smart.engine.run_song", return_value="匹配到清晨"))
 
+    def test_unique_local_in_compound_and_single(self):
+        song = dict(PLAY, mode="music_clarify", title="漠河舞厅")
+        self.ask("播放墨河舞厅", dict(song))
+        self.assertEqual(self.music.call_args.args[1]["title"], "墨河舞厅")
+        lamp = dict(mode="control", actions=[dict(op="off", ids=["light.reading"])], remember=False)
+        self.ask("关闭阅读灯然后播放墨河舞厅", dict(mode="combined", steps=[lamp, song],
+                 actions=[], remember=False, dependencies=[[1, 2, "after"]]))
+        self.assertEqual(self.music.call_count, 2)
+        self.assertEqual(self.music.call_args.args[1]["title"], "墨河舞厅")
+
     def ask(self, text, answer, turn=0, owner="user", session="dm", **options):
         def infer(text, rows, **data):
             self.sent.append(data)

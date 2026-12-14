@@ -187,7 +187,7 @@ learned 是历史词条的候选含义，仅作参考。以本次明确请求为
 _MUSIC = """
 只在本句明确要求时为绑定音箱查歌或点歌。举例、否定、定时、指定其他设备、混合设备操作均选 clarify。
 查歌或点名播放单曲用 {"mode":"music","action":"play","title":"曲名","artist":"歌手","actions":[],"remember":false}。
-仅查询用 search，播放指定歌曲用 play。保留原话和版本，未指定字段写空串，不猜歌手。没听清歌名用 music_clarify，字段相同。
+仅查询用 search，播放指定歌曲用 play。保留原话和版本，未指定字段写空串，不猜歌手。歌名有疑似错字用 music_clarify，字段相同，保留听到的原字。没有明确歌名时 title 留空。
 补充歌名或歌手时沿用原点歌模式，引用相应轮次，仅补缺或更正。只查不播的限制不能解除。
 “随便放一首小林的歌”等明确只要一首指定歌手的请求仍用 music、play，artist 填歌手原名，title 留空。
 “小林的歌”“播放小林的歌”等未限定单曲的请求用 {"mode":"music_queue","action":"artist","artist":"小林","title":"","tracks":[],"actions":[],"remember":false}。
@@ -271,9 +271,9 @@ def _validate_result(result, entities, turns, music, players):
             _require(type(a) is int and type(b) is int and 1 <= a < b <= len(steps)
                      and rule in ("after", "success"))
         for step in steps:
-            _require(step["mode"] in ("control", "query", "music_control", "music"))
+            _require(step["mode"] in ("control", "query", "music_control", "music", "music_clarify"))
             _require(step["remember"] is False)
-            if step["mode"] == "music":
+            if step["mode"] in ("music", "music_clarify"):
                 _require(music and step["action"] == "play")
             _validate_result(step, entities, None, music, players)
         _require(any(s["mode"].startswith("music") for s in steps))
@@ -351,7 +351,7 @@ def _validate_result(result, entities, turns, music, players):
 _COMBINED = """
 复合指令按此规则处理，覆盖上面单项的混合限制。明确要求立即执行多项操作且包含音乐时，
 返回 mode=combined，actions=[]，remember=false，steps 为按原文顺序排列的单项对象，
-仅限可用的 control、query、music 的 play、music_control，各项 remember=false，无 reference_turn。
+仅限可用的 control、query、music 或 music_clarify 的 play、music_control，各项 remember=false，无 reference_turn。
 若要求引用编号，只在顶层写 reference_turn=0。依赖关系由你根据本句判断，必须给出 dependencies。
 没有明确顺序时 dependencies=[]，如“关闭所有的灯和音乐”分为全屋关灯和 stop 两项。
 “先…然后…”写 [[1,2,"after"]]，明确要求成功再做写 [[1,2,"success"]]。编号从 1 开始。
