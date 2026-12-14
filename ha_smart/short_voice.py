@@ -2,6 +2,7 @@
 import asyncio
 import inspect
 import logging
+import math
 import sys
 import threading
 import time
@@ -71,18 +72,24 @@ def configure():
         log.warning("HA Smart STT not installed (%s)", type(exc).__name__)
 
 
-async def _short(path, probe, maximum):
+async def _duration(path, probe):
     try:
         duration = await probe(path)
-        if type(duration) in (int, float):
-            return 0 <= duration <= maximum
-        if duration:
+        if isinstance(duration, str):
             seconds = 0
             for part in duration.split(":"):
-                seconds = 60 * seconds + int(part)
-            return 0 <= seconds <= maximum
-    except (ValueError, TypeError, AttributeError, OSError):
+                seconds = 60 * seconds + float(part)
+            duration = seconds
+        if type(duration) in (int, float) and math.isfinite(duration) and duration >= 0:
+            return duration
+    except (ValueError, TypeError, AttributeError, OSError, OverflowError):
         pass
+    return None
+
+
+def _short(path, duration, maximum):
+    if duration is not None:
+        return duration <= maximum
     # Only use the small Telegram voice-note heuristic when length is unknown.
     try:
         audio = Path(path)
@@ -117,7 +124,11 @@ def _recognize(fn, policy, deadline, stopped, timeout, *args, **kwargs):
         left = deadline - time.monotonic()
         if stopped.is_set() or left <= 0 or (attempt and left <= policy.min_remaining):
             break
-        token = timeout.set(min(policy.attempt, max(0.01, left - 0.15), left))
+        if policy.dynamic:
+            limit = left * (0.62 if attempt < policy.retries else 0.94)
+        else:
+            limit = min(policy.attempt, max(0.01, left - 0.15), left)
+        token = timeout.set(limit)
         try:
             result = fn(*args, **kwargs)
         finally:
@@ -169,18 +180,27 @@ def attach(inbound, st, probe, policy):
         if active is None or read().get("provider") != "openai":
             return await original(path, transcribe_audio, transcribe_audio_local_fallback)
         fn = transcribe_audio or st.transcribe_audio
-        deadline = time.monotonic() + active.total
+        started = time.monotonic()
         stopped = threading.Event()
 
         def recognize(*args, **kwargs):
             return _recognize(fn, active, deadline, stopped, current, *args, **kwargs)
 
         try:
-            short = await _within(_short(path, probe, active.max_duration), active.total)
+            if active.dynamic:
+                try:
+                    duration = await _within(_duration(path, probe), 2)
+                except TimeoutError:
+                    duration = None
+                budget = 10 + duration / 2 if duration else 25
+            else:
+                duration = await _within(_duration(path, probe), active.total)
+                budget = active.total
+            deadline = started + budget
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return _TIMEOUT
-            if short:
+            if active.dynamic or _short(path, duration, active.max_duration):
                 result = await _within(original(path, recognize, _no_local), remaining)
                 return result if time.monotonic() < deadline else _TIMEOUT
         except TimeoutError:
@@ -194,6 +214,6 @@ def attach(inbound, st, probe, policy):
     clip._voice_short_policy = True
     st._load_stt_config = scoped_config
     inbound.transcribe_one_clip = clip
-    log.info("HA Smart STT registered: OpenAI only, clip<=%gs total=%gs attempt=%gs retries=%d",
-             policy.max_duration, policy.total, policy.attempt, policy.retries)
+    log.info("HA Smart STT registered: OpenAI only, dynamic=%s retries=%d",
+             policy.dynamic, policy.retries)
     return True

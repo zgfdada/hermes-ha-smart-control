@@ -38,13 +38,14 @@ class ShortVoice:
     retries: int = 1
     retry_delay: float = 0
     min_remaining: float = 1.5
+    dynamic: bool = False
 
 
 def _settings(cls, values):
     if not isinstance(values, dict) or set(values) - cls.__dataclass_fields__.keys():
         raise ValueError("请核对超时和短语音配置项")
     for key, value in values.items():
-        if key == "enabled":
+        if key in ("enabled", "dynamic"):
             valid = type(value) is bool
         elif key == "retries":
             valid = type(value) is int and value in (0, 1)

@@ -57,7 +57,9 @@ def doctor(directory, cfg):
     p = cfg.short_voice
     if p.enabled:
         from .short_voice import diagnose
-        print(f"短语音 {p.max_duration:g}s 以内，总等待 {p.total:g}s，单次 {p.attempt:g}s，"
+        mode = ("动态转写 10s 加录音时长的一半，未知时长 25s" if p.dynamic else
+                f"短语音 {p.max_duration:g}s 以内，总等待 {p.total:g}s，单次 {p.attempt:g}s")
+        print(f"{mode}，"
               f"重试 {p.retries} 次，间隔 {p.retry_delay:g}s，剩余须超过 {p.min_remaining:g}s")
         ok, reason = diagnose()
         checks["短语音策略"] = ok

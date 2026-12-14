@@ -28,6 +28,7 @@ connect = 3.5      # 每次建连上限，未建立连接时最多重连一次
 # 与顶层 voice 独立。修改后重新加载网关，详见 docs/voice.md。
 [short_voice]
 enabled = false
+dynamic = true     # 动态等待 10 秒加录音时长的一半，以下三项仅固定模式使用
 max_duration = 30
 total = 12         # 包含时长探测、预处理和重试
 attempt = 6        # 单次网络超时上限

@@ -52,7 +52,7 @@ class CLITest(unittest.TestCase):
         self.assertIn("--openai-voice", help_text.getvalue())
         self.assertEqual(self.invoke("init", "--openai-voice")[0], 0)
         cfg = load(self.directory)
-        self.assertTrue(cfg.voice and cfg.short_voice.enabled)
+        self.assertTrue(cfg.voice and cfg.short_voice.enabled and cfg.short_voice.dynamic)
         self.assertTrue(cfg.dry_run)
         self.assertFalse(cfg.senders)
         self.assertEqual(profile.read_bytes(), b"stt:\n  provider: local\n")
@@ -124,7 +124,7 @@ class CLITest(unittest.TestCase):
         self.invoke("init")
         for item in ("timeouts=3", "timeouts.gateway=nan", "timeouts.model=true",
                      "timeouts.ha=0", "timeouts.connect=-1", "timeouts.mistake=5",
-                     "short_voice.enabled=1", "short_voice.attempt=inf", "short_voice.retries=2",
+                     "short_voice.dynamic=1", "short_voice.enabled=1", "short_voice.attempt=inf", "short_voice.retries=2",
                      "short_voice.retries=false", "short_voice.retry_delay=-1",
                      "short_voice.max_duration=0", "short_voice.min_remaining=-1",
                      "short_voice.retry_delai=1", "short_voice.total=0", "timeouts.gateway=1e30"):

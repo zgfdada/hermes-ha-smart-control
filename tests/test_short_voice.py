@@ -61,6 +61,35 @@ class VoicePolicyTest(unittest.IsolatedAsyncioTestCase):
         short_voice.attach(self.inbound, self.st, self.probe, cfg)
         return self.inbound.transcribe_one_clip
 
+    async def test_dynamic_budget_includes_probe_and_retry(self):
+        clip = self.install(dynamic=True)
+        for duration, budget in [("00:35.30", 27.65), (180, 100), ("10:00", 310),
+                                 (None, 25), (float("nan"), 25), (4, 12)]:
+            with self.subTest(duration=duration):
+                self.duration = duration
+                self.results = [LOST, OK]
+                clock = iter([0, 1, 1, 5, 5, 6])
+                with patch.object(short_voice, "time", SimpleNamespace(monotonic=lambda: next(clock))):
+                    self.assertEqual((await clip("voice"))[0], OK["transcript"])
+                self.assertAlmostEqual(self.calls[-2][1]["timeout"], (budget - 1) * .62)
+                self.assertAlmostEqual(self.calls[-1][1]["timeout"], (budget - 5) * .94)
+                self.assertEqual(self.calls[-1][1]["max_retries"], 0)
+
+    async def test_dynamic_slow_probe_uses_unknown_duration(self):
+        clip = self.install(dynamic=True)
+        within = short_voice._within
+
+        async def slow_probe(coro, seconds):
+            if seconds == 2:
+                coro.close()
+                raise TimeoutError
+            self.assertTrue(23 < seconds <= 25)
+            return await within(coro, seconds)
+
+        with patch.object(short_voice, "_within", slow_probe):
+            self.assertEqual((await clip("voice"))[0], OK["transcript"])
+        self.assertEqual(len(self.calls), 1)
+
     async def test_boundary_and_explicit_callbacks(self):
         clip = self.install()
         self.results = [LOST, OK, OK]
