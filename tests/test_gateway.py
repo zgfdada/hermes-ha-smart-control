@@ -60,6 +60,21 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
         return gateway.consume(**dict({"platform": "telegram", "source": self.source,
                                "text": "家居，" + EXAMPLES[0], "message_id": "1"}, **kw))
 
+    async def test_diagnosis_handoff_respects_prefix_and_never_switches_lights(self):
+        def diagnose(text, rows, **kw):
+            result = dict(mode="native", actions=[], remember=False)
+            if kw.get("history") is not None:
+                result["reference_turn"] = 0
+            return result
+
+        question = "有人但灯没亮，请查触发记录"
+        with patch.object(gateway, "services", return_value=(self.home, diagnose)):
+            response = await self.send(text="家居，" + question)
+            self.assertIn("前缀", response["reply"])
+            with patch.object(gateway, "load", return_value=replace(self.cfg, prefix="")):
+                self.assertIsNone(await self.send(text=question, message_id="2"))
+        self.assertFalse(self.home.writes)
+
     async def test_authorized_command_and_replay(self):
         first = await self.send()
         self.assertEqual(first["action"], "handled")

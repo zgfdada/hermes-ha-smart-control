@@ -152,7 +152,7 @@ def run(db, cfg, home, infer, text, owner, *, request_id="", cancel=None, check_
         if mode not in ("control", "query") and answer.get("actions"):
             raise PlanError("无法核实操作。")
         if mode == "native":
-            return Result("请描述要查询或控制的家居设备。", native=True)
+            return Result("此请求需要 Hermes 处理。请去掉家居指令前缀后再提问。", native=True)
         if mode == "combined":
             from concurrent.futures import ThreadPoolExecutor
             from contextvars import copy_context

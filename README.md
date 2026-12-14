@@ -161,6 +161,7 @@ entities = []
 - `base_url` 填支持 [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create) 的服务根路径，代码追加 `/responses`。要求 HTTPS，本机回环地址支持 HTTP。只支持 Chat Completions 的上游不适用。
 - `senders` 采用网关提供的真实平台和用户 ID，仅处理私聊。房间名精确匹配 HA 区域名，两种范围同时设置时取交集。灯组只在所有成员都获准时可用。实控至少选一个房间或实体，建议先按实体授权。
 - 默认使用“家居”前缀，例如“家居，书房有哪些灯开着”。专用机器人可设 `prefix = ""`。这样，所有符合条件的私聊文本都可能发给解析模型，普通对话交还 Hermes 后可能多一次模型调用。
+- 排查故障时，例如“有人但灯没亮，请对比 Node-RED 流程并查历史”，无前缀模式会将识别出的排障请求交还 Hermes。使用前缀模式时请直接向 Hermes 提问，不加家居前缀。实际可查范围取决于 Hermes 已安装的工具和授权。本插件不会为此申请管理员权限或读取流程。
 
 ### 3. 验证后启用
 
